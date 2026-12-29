@@ -87,6 +87,11 @@ jobs:
           else
             echo "has_swift_pkg=false" >> "$GITHUB_OUTPUT"
           fi
+          if [ -f scripts/build-macos.sh ]; then
+            echo "has_macos_build_script=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_macos_build_script=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Set up Go
         if: steps.check.outputs.has_go_mod == 'true'
@@ -119,6 +124,10 @@ jobs:
         if: steps.check.outputs.has_swift_pkg == 'true'
         working-directory: server/native/applephotos/swift
         run: swift test
+
+      - name: Build and verify macOS app bundle
+        if: steps.check.outputs.has_go_mod == 'true' && steps.check.outputs.has_swift_pkg == 'true' && steps.check.outputs.has_macos_build_script == 'true'
+        run: bash scripts/build-macos.sh
 
   android:
     name: Android
