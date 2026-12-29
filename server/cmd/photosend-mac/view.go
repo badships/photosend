@@ -643,15 +643,31 @@ func (m *panelModel) recordsSection(c *ui.Context) {
 								}
 							})
 							if isFailed {
-								ui.Button(func() string {
-									if m.retryingID.Get() == recordID {
-										return "重试中…"
-									}
-									return "重试"
-								}).Label("重试 " + r.Filename).Disabled(func() bool {
-									return m.retryingID.Get() != ""
-								}).OnClick(func() {
-									m.retryRecord(c, recordID)
+								ui.Column().Style(s.Align(s.End), s.Gap(4)).Children(func() {
+									ui.Button(func() string {
+										if m.retryingID.Get() == recordID {
+											return "重试中…"
+										}
+										return "重试"
+									}).Label("重试 " + r.Filename).Disabled(func() bool {
+										retrying := m.retryingID.Get() != ""
+										dismissing := m.dismissingID.Get() != ""
+										return retrying || dismissing
+									}).OnClick(func() {
+										m.retryRecord(c, recordID)
+									})
+									ui.Button(func() string {
+										if m.dismissingID.Get() == recordID {
+											return "忽略中…"
+										}
+										return "忽略"
+									}).Label("忽略 " + r.Filename).Style(lowWeightBtnStyle).Disabled(func() bool {
+										retrying := m.retryingID.Get() != ""
+										dismissing := m.dismissingID.Get() != ""
+										return retrying || dismissing
+									}).OnClick(func() {
+										m.dismissRecord(c, recordID)
+									})
 								})
 							}
 						})

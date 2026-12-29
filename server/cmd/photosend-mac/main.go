@@ -66,6 +66,10 @@ func (b *liveBackend) RetryFailed(ctx context.Context, recordID string) (store.S
 	return b.engine.RetryFailed(ctx, recordID)
 }
 
+func (b *liveBackend) DismissFailed(ctx context.Context, recordID string) error {
+	return b.engine.DismissFailed(ctx, recordID)
+}
+
 func (b *liveBackend) PairingPayload(lanHost, tailscaleHost string, port int) (protocol.PairingPayload, error) {
 	return b.engine.PairingPayload(lanHost, tailscaleHost, port)
 }

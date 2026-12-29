@@ -1036,8 +1036,12 @@ func TestRetryFailedEdgeCasesAndReentrantSubscriber(t *testing.T) {
 
 	// Subscriber calls back into Engine synchronously to verify callbacks run outside locks.
 	var reentrantSawDest atomic.Bool
+	var sawDismissed atomic.Bool
 	unsub := env.engine.Subscribe(func(ev Event) {
-		if ev.Type == EventRecordFailed || ev.Type == EventRecordImported {
+		if ev.Type == EventRecordFailed || ev.Type == EventRecordImported || ev.Type == EventRecordDismissed {
+			if ev.Type == EventRecordDismissed {
+				sawDismissed.Store(true)
+			}
 			if env.engine.DestinationKind().Valid() {
 				reentrantSawDest.Store(true)
 			}
@@ -1086,7 +1090,7 @@ func TestRetryFailedEdgeCasesAndReentrantSubscriber(t *testing.T) {
 		t.Fatalf("failed retry must not touch ledger")
 	}
 
-	// Case 2: Fingerprint already exists in ledger when retrying -> skips Ingest, marks succeeded, deletes staging.
+	// Case 2: Fingerprint already exists in ledger when retrying -> skips Ingest, converges by removing failed row & staging, emits EventRecordDismissed.
 	data2 := []byte("retry-already-in-ledger")
 	hash2 := sha256Hex(data2)
 	resp, body = env.uploadBytes(dev.DeviceToken, "up-retry-dup", protocol.UploadPartPrimary, 0, data2)
@@ -1104,7 +1108,7 @@ func TestRetryFailedEdgeCasesAndReentrantSubscriber(t *testing.T) {
 	resp, body = env.doJSON(http.MethodPost, "/api/v1/uploads/up-retry-dup/commit", dev.DeviceToken, req2)
 	assertErrorCode(t, resp, body, http.StatusInternalServerError, protocol.ErrorCodeDestinationError)
 
-	failedRec, err := env.store.RecordFailed(context.Background(), "up-retry-dup", dev.DeviceID, req2, protocol.DestinationApplePhotos, "old err")
+	failedRec, _, err := env.store.RecordFailed(context.Background(), "up-retry-dup", dev.DeviceID, req2, protocol.DestinationApplePhotos, "old err")
 	if err != nil {
 		t.Fatalf("record failed: %v", err)
 	}
@@ -1119,18 +1123,36 @@ func TestRetryFailedEdgeCasesAndReentrantSubscriber(t *testing.T) {
 	}
 
 	callsBefore := fake.calls.Load()
-	updated, err := env.engine.RetryFailed(context.Background(), failedRec.ID)
+	converged, err := env.engine.RetryFailed(context.Background(), failedRec.ID)
 	if err != nil {
 		t.Fatalf("retry already-in-ledger: %v", err)
 	}
 	if fake.calls.Load() != callsBefore {
 		t.Fatalf("expected Ingest skipped when fingerprint already in ledger")
 	}
-	if updated.Status != store.RecordStatusImported {
-		t.Fatalf("expected imported status, got %+v", updated)
+	if converged.ID != failedRec.ID || converged.Status != store.RecordStatusFailed {
+		t.Fatalf("expected converged failed record snapshot, got %+v", converged)
+	}
+	if _, err := env.store.GetRecord(context.Background(), failedRec.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected failed record removed on ledger-hit retry, got %v", err)
+	}
+	recent, err := env.engine.RecentRecords(context.Background(), 20)
+	if err != nil {
+		t.Fatalf("recent records: %v", err)
+	}
+	for _, r := range recent {
+		if r.OriginalSHA256 == hash2 && r.Status == store.RecordStatusImported {
+			t.Fatalf("retry hit on ledger must not fabricate imported record: %+v", r)
+		}
+	}
+	if ok, err := env.store.HasFingerprint(context.Background(), hash2); err != nil || !ok {
+		t.Fatalf("ledger must keep hash2 intact: (%v, %v)", ok, err)
 	}
 	if _, err := env.staging.Status("up-retry-dup"); !errors.Is(err, staging.ErrNotFound) {
 		t.Fatalf("expected staging deleted, got %v", err)
+	}
+	if !sawDismissed.Load() {
+		t.Fatalf("expected EventRecordDismissed emitted on ledger-hit retry")
 	}
 	if !reentrantSawDest.Load() {
 		t.Fatalf("expected subscriber callback to run without deadlocking")
@@ -1455,5 +1477,300 @@ func TestConfigAndSetDestinationGuards(t *testing.T) {
 	env := newTestEnv(t, 0, false, nil)
 	if err := env.engine.SetDestination(nil); err == nil {
 		t.Fatalf("expected error on nil destination")
+	}
+}
+
+func TestCommitDedupCloseoutAndDuplicateDismissal(t *testing.T) {
+	fake := &flakySink{
+		kind:    protocol.DestinationApplePhotos,
+		failErr: errors.New("temporary failure"),
+	}
+	env := newTestEnv(t, 0, false, fake)
+	dev := env.pairDevice("dev-dedup", "Phone X")
+
+	var evMu sync.Mutex
+	var dismissedEvents int
+	unsub := env.engine.Subscribe(func(ev Event) {
+		if ev.Type == EventRecordDismissed {
+			evMu.Lock()
+			dismissedEvents++
+			evMu.Unlock()
+		}
+	})
+	defer unsub()
+
+	// 1. Multiple commit failures keep only 1 failed record and delete stale staging dirs.
+	data1 := []byte("hdr-v1-bytes")
+	hash1 := sha256Hex(data1)
+	resp, body := env.uploadBytes(dev.DeviceToken, "up-f1", protocol.UploadPartPrimary, 0, data1)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("upload f1: %d %s", resp.StatusCode, string(body))
+	}
+	req1 := protocol.CommitRequest{
+		MediaType:      protocol.MediaTypePhoto,
+		Filename:       "IMG_001.jpg",
+		OriginalSHA256: hash1,
+		PayloadSHA256:  hash1,
+		TakenAt:        "2026-06-15T21:00:00Z",
+		DeviceName:     "Phone X",
+	}
+	resp, body = env.doJSON(http.MethodPost, "/api/v1/uploads/up-f1/commit", dev.DeviceToken, req1)
+	assertErrorCode(t, resp, body, http.StatusInternalServerError, protocol.ErrorCodeDestinationError)
+
+	// Second failure with same hash and new upload_id cleans up-f1 staging and keeps up-f2.
+	resp, body = env.uploadBytes(dev.DeviceToken, "up-f2", protocol.UploadPartPrimary, 0, data1)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("upload f2: %d %s", resp.StatusCode, string(body))
+	}
+	fake.mu.Lock()
+	fake.failErr = errors.New("second failure")
+	fake.mu.Unlock()
+	resp, body = env.doJSON(http.MethodPost, "/api/v1/uploads/up-f2/commit", dev.DeviceToken, req1)
+	assertErrorCode(t, resp, body, http.StatusInternalServerError, protocol.ErrorCodeDestinationError)
+
+	if _, err := env.staging.Status("up-f1"); !errors.Is(err, staging.ErrNotFound) {
+		t.Fatalf("expected stale staging up-f1 deleted, got %v", err)
+	}
+	if _, err := env.staging.Status("up-f2"); err != nil {
+		t.Fatalf("expected latest staging up-f2 preserved, got %v", err)
+	}
+	failed, err := env.engine.FailedRecords(context.Background())
+	if err != nil || len(failed) != 1 || failed[0].UploadID != "up-f2" {
+		t.Fatalf("expected 1 failed record (up-f2), got %+v err=%v", failed, err)
+	}
+
+	// 2. Final commit succeeds with same (device_id, filename) and new hash -> old failed card and staging vanish.
+	data2 := []byte("hdr-v2-bytes-rewritten")
+	hash2 := sha256Hex(data2)
+	resp, body = env.uploadBytes(dev.DeviceToken, "up-ok", protocol.UploadPartPrimary, 0, data2)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("upload ok: %d %s", resp.StatusCode, string(body))
+	}
+	fake.mu.Lock()
+	fake.failErr = nil
+	fake.mu.Unlock()
+	req2 := req1
+	req2.OriginalSHA256 = hash2
+	req2.PayloadSHA256 = hash2
+	resp, body = env.doJSON(http.MethodPost, "/api/v1/uploads/up-ok/commit", dev.DeviceToken, req2)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("commit ok: %d %s", resp.StatusCode, string(body))
+	}
+
+	if _, err := env.staging.Status("up-f2"); !errors.Is(err, staging.ErrNotFound) {
+		t.Fatalf("expected old failed staging up-f2 cleaned on commit success, got %v", err)
+	}
+	if _, err := env.staging.Status("up-ok"); !errors.Is(err, staging.ErrNotFound) {
+		t.Fatalf("expected active staging up-ok cleaned on commit success, got %v", err)
+	}
+	failed, err = env.engine.FailedRecords(context.Background())
+	if err != nil || len(failed) != 0 {
+		t.Fatalf("expected 0 failed records after success, got %+v err=%v", failed, err)
+	}
+	recent, err := env.engine.RecentRecords(context.Background(), 10)
+	if err != nil || len(recent) != 1 || recent[0].Status != store.RecordStatusImported || recent[0].OriginalSHA256 != hash2 {
+		t.Fatalf("expected only 1 imported record in recent, got %+v err=%v", recent, err)
+	}
+
+	// 3. Duplicate commit cleans residual failed row & staging and emits EventRecordDismissed.
+	dupData := []byte("dup-with-residual-failed")
+	dupHash := sha256Hex(dupData)
+	resp, body = env.uploadBytes(dev.DeviceToken, "up-dup-fail", protocol.UploadPartPrimary, 0, dupData)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("upload dup-fail: %d %s", resp.StatusCode, string(body))
+	}
+	dupReq := protocol.CommitRequest{
+		MediaType:      protocol.MediaTypePhoto,
+		Filename:       "IMG_DUP.jpg",
+		OriginalSHA256: dupHash,
+		PayloadSHA256:  dupHash,
+		TakenAt:        "2026-06-15T21:05:00Z",
+		DeviceName:     "Phone X",
+	}
+	fake.mu.Lock()
+	fake.failErr = errors.New("fail before baseline")
+	fake.mu.Unlock()
+	resp, body = env.doJSON(http.MethodPost, "/api/v1/uploads/up-dup-fail/commit", dev.DeviceToken, dupReq)
+	assertErrorCode(t, resp, body, http.StatusInternalServerError, protocol.ErrorCodeDestinationError)
+
+	// Seed ledger so subsequent commit hits duplicate branch.
+	if _, _, err := env.store.RecordBaseline(context.Background(), dev.DeviceID, []protocol.BaselineItem{{
+		OriginalSHA256: dupHash,
+		MediaType:      protocol.MediaTypePhoto,
+		TakenAt:        "2026-06-15T21:05:00Z",
+		Filename:       "IMG_DUP.jpg",
+	}}); err != nil {
+		t.Fatalf("seed baseline dup: %v", err)
+	}
+	resp, body = env.uploadBytes(dev.DeviceToken, "up-dup-new", protocol.UploadPartPrimary, 0, dupData)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("upload dup-new: %d %s", resp.StatusCode, string(body))
+	}
+	resp, body = env.doJSON(http.MethodPost, "/api/v1/uploads/up-dup-new/commit", dev.DeviceToken, dupReq)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("commit duplicate: %d %s", resp.StatusCode, string(body))
+	}
+	var dupResp protocol.CommitResponse
+	if err := json.Unmarshal(body, &dupResp); err != nil {
+		t.Fatalf("unmarshal duplicate: %v", err)
+	}
+	if dupResp.Status != protocol.CommitStatusDuplicate {
+		t.Fatalf("expected duplicate status, got %+v", dupResp)
+	}
+	if _, err := env.staging.Status("up-dup-fail"); !errors.Is(err, staging.ErrNotFound) {
+		t.Fatalf("expected residual failed staging up-dup-fail cleaned, got %v", err)
+	}
+	if _, err := env.staging.Status("up-dup-new"); !errors.Is(err, staging.ErrNotFound) {
+		t.Fatalf("expected duplicate staging up-dup-new cleaned, got %v", err)
+	}
+	failed, err = env.engine.FailedRecords(context.Background())
+	if err != nil || len(failed) != 0 {
+		t.Fatalf("expected 0 failed records after duplicate closeout, got %+v err=%v", failed, err)
+	}
+	evMu.Lock()
+	gotDismissed := dismissedEvents
+	evMu.Unlock()
+	if gotDismissed != 1 {
+		t.Fatalf("expected 1 EventRecordDismissed, got %d", gotDismissed)
+	}
+}
+
+func TestDismissFailedAndHashLockSerialization(t *testing.T) {
+	fake := &flakySink{
+		kind:    protocol.DestinationApplePhotos,
+		failErr: errors.New("initial fail"),
+	}
+	env := newTestEnv(t, 0, false, fake)
+	dev := env.pairDevice("dev-dismiss", "Phone X")
+
+	// 1. Seed an imported record and verify DismissFailed rejects it.
+	impData := []byte("imported-cannot-dismiss")
+	impHash := sha256Hex(impData)
+	impReq := protocol.CommitRequest{
+		MediaType:      protocol.MediaTypePhoto,
+		Filename:       "IMG_IMP.jpg",
+		OriginalSHA256: impHash,
+		PayloadSHA256:  impHash,
+		TakenAt:        "2026-06-15T22:00:00Z",
+		DeviceName:     "Phone X",
+	}
+	impRec, _, err := env.store.RecordImported(context.Background(), dev.DeviceID, "up-imp", impReq, protocol.DestinationApplePhotos, false, "")
+	if err != nil {
+		t.Fatalf("seed imported: %v", err)
+	}
+	if err := env.engine.DismissFailed(context.Background(), impRec.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("DismissFailed on imported err=%v, want store.ErrNotFound", err)
+	}
+	if err := env.engine.DismissFailed(context.Background(), "nonexistent"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("DismissFailed on nonexistent err=%v, want store.ErrNotFound", err)
+	}
+
+	// 2. DismissFailed removes failed record & staging, preserves ledger, emits EventRecordDismissed reentrantly.
+	var sawDismissed atomic.Bool
+	unsub := env.engine.Subscribe(func(ev Event) {
+		if ev.Type == EventRecordDismissed {
+			sawDismissed.Store(true)
+			_, _ = env.engine.FailedRecords(context.Background())
+		}
+	})
+	defer unsub()
+
+	failData := []byte("dismiss-me-bytes")
+	failHash := sha256Hex(failData)
+	resp, body := env.uploadBytes(dev.DeviceToken, "up-dismiss", protocol.UploadPartPrimary, 0, failData)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("upload dismiss: %d %s", resp.StatusCode, string(body))
+	}
+	failReq := protocol.CommitRequest{
+		MediaType:      protocol.MediaTypePhoto,
+		Filename:       "IMG_DISMISS.jpg",
+		OriginalSHA256: failHash,
+		PayloadSHA256:  failHash,
+		TakenAt:        "2026-06-15T22:01:00Z",
+		DeviceName:     "Phone X",
+	}
+	resp, body = env.doJSON(http.MethodPost, "/api/v1/uploads/up-dismiss/commit", dev.DeviceToken, failReq)
+	assertErrorCode(t, resp, body, http.StatusInternalServerError, protocol.ErrorCodeDestinationError)
+
+	failed, err := env.engine.FailedRecords(context.Background())
+	if err != nil || len(failed) != 1 {
+		t.Fatalf("expected 1 failed record, got %+v err=%v", failed, err)
+	}
+	if err := env.engine.DismissFailed(context.Background(), failed[0].ID); err != nil {
+		t.Fatalf("DismissFailed: %v", err)
+	}
+	if _, err := env.store.GetRecord(context.Background(), failed[0].ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected dismissed record gone, got %v", err)
+	}
+	if _, err := env.staging.Status("up-dismiss"); !errors.Is(err, staging.ErrNotFound) {
+		t.Fatalf("expected dismissed staging deleted, got %v", err)
+	}
+	if exists, _ := env.store.HasFingerprint(context.Background(), failHash); exists {
+		t.Fatalf("DismissFailed must not touch ledger")
+	}
+	if !sawDismissed.Load() {
+		t.Fatalf("expected EventRecordDismissed emitted")
+	}
+
+	// 3. DismissFailed waits for in-flight RetryFailed Ingest holding lockHash and never deletes staging mid-Ingest.
+	lockData := []byte("lock-serialization-bytes")
+	lockHash := sha256Hex(lockData)
+	resp, body = env.uploadBytes(dev.DeviceToken, "up-lock", protocol.UploadPartPrimary, 0, lockData)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("upload lock: %d %s", resp.StatusCode, string(body))
+	}
+	lockReq := protocol.CommitRequest{
+		MediaType:      protocol.MediaTypePhoto,
+		Filename:       "IMG_LOCK.jpg",
+		OriginalSHA256: lockHash,
+		PayloadSHA256:  lockHash,
+		TakenAt:        "2026-06-15T22:02:00Z",
+		DeviceName:     "Phone X",
+	}
+	resp, body = env.doJSON(http.MethodPost, "/api/v1/uploads/up-lock/commit", dev.DeviceToken, lockReq)
+	assertErrorCode(t, resp, body, http.StatusInternalServerError, protocol.ErrorCodeDestinationError)
+
+	failed, err = env.engine.FailedRecords(context.Background())
+	if err != nil || len(failed) != 1 {
+		t.Fatalf("expected 1 failed record for lock test, got %+v err=%v", failed, err)
+	}
+
+	gate := make(chan struct{})
+	entered := make(chan struct{}, 1)
+	fake.mu.Lock()
+	fake.failErr = nil
+	fake.gate = gate
+	fake.entered = entered
+	fake.mu.Unlock()
+
+	retryDone := make(chan error, 1)
+	go func() {
+		_, rErr := env.engine.RetryFailed(context.Background(), failed[0].ID)
+		retryDone <- rErr
+	}()
+
+	<-entered
+
+	dismissDone := make(chan error, 1)
+	go func() {
+		dismissDone <- env.engine.DismissFailed(context.Background(), failed[0].ID)
+	}()
+
+	// While Ingest holds lockHash, DismissFailed must remain blocked and staging must still exist.
+	select {
+	case err := <-dismissDone:
+		t.Fatalf("DismissFailed returned while Ingest held lockHash: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+	if _, err := env.staging.Status("up-lock"); err != nil {
+		t.Fatalf("staging deleted while Ingest held lockHash: %v", err)
+	}
+
+	close(gate)
+	if err := <-retryDone; err != nil {
+		t.Fatalf("RetryFailed failed: %v", err)
+	}
+	if err := <-dismissDone; !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("DismissFailed after RetryFailed succeeded err=%v, want store.ErrNotFound", err)
 	}
 }

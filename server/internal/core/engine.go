@@ -35,6 +35,7 @@ type EventType string
 const (
 	EventRecordImported     EventType = "record_imported"
 	EventRecordFailed       EventType = "record_failed"
+	EventRecordDismissed    EventType = "record_dismissed"
 	EventDevicePaired       EventType = "device_paired"
 	EventDeviceRevoked      EventType = "device_revoked"
 	EventDestinationChanged EventType = "destination_changed"
@@ -445,23 +446,27 @@ func (e *Engine) RetryFailed(ctx context.Context, recordID string) (store.SyncRe
 		return store.SyncRecord{}, err
 	}
 	if exists {
-		destKind := current.Destination
-		if !destKind.Valid() {
-			destKind = e.DestinationKind()
-		}
-		updated, err := e.store.MarkRetrySucceeded(ctx, recordID, current.DeviceID, req, destKind, current.DegradedStatic, "")
+		staleUploadIDs, err := e.store.DeleteFailedMatching(ctx, current.DeviceID, req.OriginalSHA256, req.Filename)
 		if err != nil {
 			return store.SyncRecord{}, err
 		}
-		_ = e.staging.Delete(current.UploadID)
-		updatedCopy := updated
-		pendingEvent = &Event{
-			Type:        EventRecordImported,
-			Timestamp:   e.nowUTC(),
-			Record:      &updatedCopy,
-			Destination: destKind,
+		if current.UploadID != "" {
+			_ = e.staging.Delete(current.UploadID)
 		}
-		return updated, nil
+		for _, staleID := range staleUploadIDs {
+			if staleID != current.UploadID {
+				_ = e.staging.Delete(staleID)
+			}
+		}
+		currentCopy := current
+		pendingEvent = &Event{
+			Type:        EventRecordDismissed,
+			Timestamp:   e.nowUTC(),
+			Record:      &currentCopy,
+			DeviceID:    current.DeviceID,
+			Destination: current.Destination,
+		}
+		return current, nil
 	}
 
 	status, err := e.staging.Status(current.UploadID)
@@ -533,6 +538,53 @@ func (e *Engine) RetryFailed(ctx context.Context, recordID string) (store.SyncRe
 		Destination: resultDest,
 	}
 	return updated, nil
+}
+
+// DismissFailed removes a failed sync record and its staging data without
+// modifying the anti-resurrection ledger. Non-failed or missing records return
+// store.ErrNotFound. EventRecordDismissed is emitted after releasing lockHash.
+func (e *Engine) DismissFailed(ctx context.Context, recordID string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	rec, err := e.store.GetRecord(ctx, recordID)
+	if err != nil {
+		return err
+	}
+	if rec.Status != store.RecordStatusFailed {
+		return store.ErrNotFound
+	}
+
+	var pendingEvent *Event
+	defer func() {
+		if pendingEvent != nil {
+			e.emit(*pendingEvent)
+		}
+	}()
+
+	if rec.OriginalSHA256 != "" {
+		unlock := e.lockHash(rec.OriginalSHA256)
+		defer unlock()
+	}
+
+	deleted, err := e.store.DeleteFailedRecord(ctx, recordID)
+	if err != nil {
+		return err
+	}
+	if deleted.UploadID != "" {
+		_ = e.staging.Delete(deleted.UploadID)
+	}
+
+	deletedCopy := deleted
+	pendingEvent = &Event{
+		Type:        EventRecordDismissed,
+		Timestamp:   e.nowUTC(),
+		Record:      &deletedCopy,
+		DeviceID:    deleted.DeviceID,
+		Destination: deleted.Destination,
+	}
+	return nil
 }
 
 func (e *Engine) lockHash(hash string) func() {

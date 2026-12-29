@@ -364,6 +364,19 @@ func (e *Engine) handleUploadCommit(w http.ResponseWriter, r *http.Request, dev 
 	}
 	if exists {
 		_ = e.staging.Delete(uploadID)
+		staleUploadIDs, delErr := e.store.DeleteFailedMatching(r.Context(), dev.DeviceID, req.OriginalSHA256, req.Filename)
+		if delErr == nil && len(staleUploadIDs) > 0 {
+			for _, staleID := range staleUploadIDs {
+				if staleID != uploadID {
+					_ = e.staging.Delete(staleID)
+				}
+			}
+			pendingEvent = &Event{
+				Type:      EventRecordDismissed,
+				Timestamp: e.nowUTC(),
+				DeviceID:  dev.DeviceID,
+			}
+		}
 		writeJSON(w, http.StatusOK, protocol.CommitResponse{
 			Status:         protocol.CommitStatusDuplicate,
 			OriginalSHA256: req.OriginalSHA256,
@@ -400,8 +413,13 @@ func (e *Engine) handleUploadCommit(w http.ResponseWriter, r *http.Request, dev 
 	destKind := dest.Kind()
 	res, err := dest.Ingest(r.Context(), buildIngestInput(uploadID, status, req, takenAt))
 	if err != nil {
-		rec, recErr := e.store.RecordFailed(r.Context(), uploadID, dev.DeviceID, req, destKind, err.Error())
+		rec, staleUploadIDs, recErr := e.store.RecordFailed(r.Context(), uploadID, dev.DeviceID, req, destKind, err.Error())
 		if recErr == nil {
+			for _, staleID := range staleUploadIDs {
+				if staleID != uploadID {
+					_ = e.staging.Delete(staleID)
+				}
+			}
 			recCopy := rec
 			pendingEvent = &Event{
 				Type:        EventRecordFailed,
@@ -428,12 +446,17 @@ func (e *Engine) handleUploadCommit(w http.ResponseWriter, r *http.Request, dev 
 	}
 
 	// Step 5: Atomically record ledger + sync_records, clean staging, emit event.
-	rec, err := e.store.RecordImported(r.Context(), dev.DeviceID, uploadID, req, resultDest, res.DegradedStatic, res.DegradeReason)
+	rec, staleUploadIDs, err := e.store.RecordImported(r.Context(), dev.DeviceID, uploadID, req, resultDest, res.DegradedStatic, res.DegradeReason)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, protocol.ErrorCodeInternalError, "Failed to persist import ledger record")
 		return
 	}
 	_ = e.staging.Delete(uploadID)
+	for _, staleID := range staleUploadIDs {
+		if staleID != uploadID {
+			_ = e.staging.Delete(staleID)
+		}
+	}
 
 	recCopy := rec
 	pendingEvent = &Event{

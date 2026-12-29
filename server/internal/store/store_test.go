@@ -368,7 +368,7 @@ func TestFailedRecordAtomicRetryAndTodayCount(t *testing.T) {
 		TakenAt:        "2026-12-28T20:00:00+08:00",
 		DeviceName:     "Phone Example",
 	}
-	if _, err := s.RecordImported(ctx, "dev-1", "up-prev", prevReq, protocol.DestinationLocalFolder, false, ""); err != nil {
+	if _, _, err := s.RecordImported(ctx, "dev-1", "up-prev", prevReq, protocol.DestinationLocalFolder, false, ""); err != nil {
 		t.Fatalf("RecordImported prev: %v", err)
 	}
 
@@ -388,7 +388,7 @@ func TestFailedRecordAtomicRetryAndTodayCount(t *testing.T) {
 		DeviceName:              "Phone Example",
 		StrippedStatic:          true,
 	}
-	failedRec, err := s.RecordFailed(ctx, "up-retry", "dev-1", failReq, protocol.DestinationLocalFolder, "disk full")
+	failedRec, _, err := s.RecordFailed(ctx, "up-retry", "dev-1", failReq, protocol.DestinationLocalFolder, "disk full")
 	if err != nil {
 		t.Fatalf("RecordFailed: %v", err)
 	}
@@ -448,7 +448,7 @@ func TestFailedRecordAtomicRetryAndTodayCount(t *testing.T) {
 		TakenAt:        "2026-12-29T00:00:00+08:00",
 		DeviceName:     "Phone Example",
 	}
-	if _, err := s.RecordImported(ctx, "dev-1", "up-mid", midnightReq, protocol.DestinationLocalFolder, false, ""); err != nil {
+	if _, _, err := s.RecordImported(ctx, "dev-1", "up-mid", midnightReq, protocol.DestinationLocalFolder, false, ""); err != nil {
 		t.Fatalf("RecordImported midnight: %v", err)
 	}
 
@@ -500,7 +500,7 @@ func TestRecordImportedAndRetryDegradeReason(t *testing.T) {
 
 	// RecordImported with degradedStatic=true trims and persists degradeReason.
 	degReq := makeReq("deg-imp", "MVIMG_001.jpg", protocol.MediaTypeMotionPhoto)
-	impDeg, err := s.RecordImported(ctx, "dev-1", "up-deg-imp", degReq, protocol.DestinationApplePhotos, true, "  [motion_photo_parse] missing video tail  ")
+	impDeg, _, err := s.RecordImported(ctx, "dev-1", "up-deg-imp", degReq, protocol.DestinationApplePhotos, true, "  [motion_photo_parse] missing video tail  ")
 	if err != nil {
 		t.Fatalf("RecordImported degraded: %v", err)
 	}
@@ -515,7 +515,7 @@ func TestRecordImportedAndRetryDegradeReason(t *testing.T) {
 
 	// RecordImported with degradedStatic=false forces error_message to "".
 	cleanReq := makeReq("clean-imp", "IMG_002.jpg", protocol.MediaTypePhoto)
-	impClean, err := s.RecordImported(ctx, "dev-1", "up-clean-imp", cleanReq, protocol.DestinationApplePhotos, false, "  must be cleared  ")
+	impClean, _, err := s.RecordImported(ctx, "dev-1", "up-clean-imp", cleanReq, protocol.DestinationApplePhotos, false, "  must be cleared  ")
 	if err != nil {
 		t.Fatalf("RecordImported clean: %v", err)
 	}
@@ -529,7 +529,7 @@ func TestRecordImportedAndRetryDegradeReason(t *testing.T) {
 
 	// MarkRetrySucceeded with degradedStatic=true overwrites failure message with trimmed degradeReason.
 	retryDegReq := makeReq("retry-deg", "MVIMG_003.jpg", protocol.MediaTypeMotionPhoto)
-	failedDeg, err := s.RecordFailed(ctx, "up-retry-deg", "dev-1", retryDegReq, protocol.DestinationApplePhotos, "old failure")
+	failedDeg, _, err := s.RecordFailed(ctx, "up-retry-deg", "dev-1", retryDegReq, protocol.DestinationApplePhotos, "old failure")
 	if err != nil {
 		t.Fatalf("RecordFailed retryDeg: %v", err)
 	}
@@ -548,7 +548,7 @@ func TestRecordImportedAndRetryDegradeReason(t *testing.T) {
 
 	// MarkRetrySucceeded with degradedStatic=false clears old failure message even when reason is non-empty.
 	retryCleanReq := makeReq("retry-clean", "IMG_004.jpg", protocol.MediaTypePhoto)
-	failedClean, err := s.RecordFailed(ctx, "up-retry-clean", "dev-1", retryCleanReq, protocol.DestinationApplePhotos, "old failure")
+	failedClean, _, err := s.RecordFailed(ctx, "up-retry-clean", "dev-1", retryCleanReq, protocol.DestinationApplePhotos, "old failure")
 	if err != nil {
 		t.Fatalf("RecordFailed retryClean: %v", err)
 	}
@@ -566,7 +566,7 @@ func TestRecordImportedAndRetryDegradeReason(t *testing.T) {
 
 	// MarkRetrySucceeded with degradedStatic=true and whitespace-only reason persists "".
 	retryBlankReq := makeReq("retry-blank", "MVIMG_005.jpg", protocol.MediaTypeMotionPhoto)
-	failedBlank, err := s.RecordFailed(ctx, "up-retry-blank", "dev-1", retryBlankReq, protocol.DestinationApplePhotos, "old failure")
+	failedBlank, _, err := s.RecordFailed(ctx, "up-retry-blank", "dev-1", retryBlankReq, protocol.DestinationApplePhotos, "old failure")
 	if err != nil {
 		t.Fatalf("RecordFailed retryBlank: %v", err)
 	}
@@ -625,7 +625,7 @@ func TestConcurrentAccessRaceSafe(t *testing.T) {
 					TakenAt:        "2026-12-29T09:00:00Z",
 					DeviceName:     fmt.Sprintf("Device %d", workerID),
 				}
-				if _, err := s.RecordImported(ctx, devID, fmt.Sprintf("up-%d-%d", workerID, i), req, protocol.DestinationLocalFolder, false, ""); err != nil {
+				if _, _, err := s.RecordImported(ctx, devID, fmt.Sprintf("up-%d-%d", workerID, i), req, protocol.DestinationLocalFolder, false, ""); err != nil {
 					errCh <- fmt.Errorf("RecordImported %d/%d: %w", workerID, i, err)
 					return
 				}
@@ -654,4 +654,687 @@ func TestConcurrentAccessRaceSafe(t *testing.T) {
 	if count != workers*opsPerWorker {
 		t.Fatalf("final TodayImportedCount = %d, want %d", count, workers*opsPerWorker)
 	}
+}
+
+func assertStringSliceEqual(t *testing.T, label string, got, want []string) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("%s = %v, want %v", label, got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("%s = %v, want %v", label, got, want)
+		}
+	}
+}
+
+func insertRawSyncRecord(t *testing.T, s *Store, rec SyncRecord) {
+	t.Helper()
+	_, err := s.db.ExecContext(context.Background(), `
+		INSERT INTO sync_records (
+			id, upload_id, device_id, device_name, filename, media_type,
+			original_sha256, status, destination, degraded_static,
+			error_message, commit_request_json, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`,
+		rec.ID, rec.UploadID, rec.DeviceID, rec.DeviceName, rec.Filename, string(rec.MediaType),
+		rec.OriginalSHA256, string(rec.Status), string(rec.Destination), boolToInt(rec.DegradedStatic),
+		rec.ErrorMessage, rec.CommitRequestJSON, formatTime(rec.CreatedAt), formatTime(rec.UpdatedAt),
+	)
+	if err != nil {
+		t.Fatalf("insert raw sync_record %q: %v", rec.ID, err)
+	}
+}
+
+func TestRecordFailedInPlaceDedupAndBoundaries(t *testing.T) {
+	s, _ := openTestStore(t)
+	ctx := context.Background()
+
+	t0 := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	s.now = func() time.Time { return t0 }
+
+	hashA := makeHash("dedup-a")
+	reqA1 := protocol.CommitRequest{
+		MediaType:      protocol.MediaTypePhoto,
+		Filename:       "IMG_001.jpg",
+		OriginalSHA256: hashA,
+		PayloadSHA256:  hashA,
+		TakenAt:        "2026-12-29T09:00:00Z",
+		DeviceName:     "Phone X",
+	}
+	first, stale, err := s.RecordFailed(ctx, "up-1", "dev-1", reqA1, protocol.DestinationApplePhotos, "err 1")
+	if err != nil {
+		t.Fatalf("RecordFailed 1: %v", err)
+	}
+	if len(stale) != 0 {
+		t.Fatalf("expected no stale upload IDs on first insert, got %v", stale)
+	}
+
+	// Same original_sha256 fails again with a new upload_id -> merges in place.
+	s.now = func() time.Time { return t0.Add(time.Minute) }
+	second, stale, err := s.RecordFailed(ctx, "up-2", "dev-1", reqA1, protocol.DestinationLocalFolder, "err 2")
+	if err != nil {
+		t.Fatalf("RecordFailed 2: %v", err)
+	}
+	if second.ID != first.ID || second.UploadID != "up-2" || second.ErrorMessage != "err 2" || second.Destination != protocol.DestinationLocalFolder {
+		t.Fatalf("expected in-place update on %s, got %+v", first.ID, second)
+	}
+	assertStringSliceEqual(t, "stale after same hash retry", stale, []string{"up-1"})
+
+	// Same upload_id retrying again must not report the active upload_id as stale.
+	s.now = func() time.Time { return t0.Add(2 * time.Minute) }
+	third, stale, err := s.RecordFailed(ctx, "up-2", "dev-1", reqA1, protocol.DestinationApplePhotos, "err 3")
+	if err != nil {
+		t.Fatalf("RecordFailed 3: %v", err)
+	}
+	if third.ID != first.ID || third.ErrorMessage != "err 3" {
+		t.Fatalf("unexpected third record: %+v", third)
+	}
+	if len(stale) != 0 {
+		t.Fatalf("expected active upload_id excluded from stale list, got %v", stale)
+	}
+
+	// Same device + filename with a new original_sha256 (e.g. post-capture HDR rewrite) merges in place.
+	hashA2 := makeHash("dedup-a-hdr")
+	reqA2 := reqA1
+	reqA2.OriginalSHA256 = hashA2
+	reqA2.PayloadSHA256 = hashA2
+	s.now = func() time.Time { return t0.Add(3 * time.Minute) }
+	fourth, stale, err := s.RecordFailed(ctx, "up-3", "dev-1", reqA2, protocol.DestinationApplePhotos, "err hdr")
+	if err != nil {
+		t.Fatalf("RecordFailed hdr rewrite: %v", err)
+	}
+	if fourth.ID != first.ID || fourth.OriginalSHA256 != hashA2 || fourth.UploadID != "up-3" {
+		t.Fatalf("expected merge on same (device_id, filename), got %+v", fourth)
+	}
+	assertStringSliceEqual(t, "stale after hdr rewrite", stale, []string{"up-2"})
+
+	// Different device with same filename and different hash must NOT merge.
+	hashB := makeHash("dedup-b")
+	reqB := reqA1
+	reqB.OriginalSHA256 = hashB
+	reqB.PayloadSHA256 = hashB
+	otherDev, stale, err := s.RecordFailed(ctx, "up-b1", "dev-2", reqB, protocol.DestinationApplePhotos, "err dev-2")
+	if err != nil {
+		t.Fatalf("RecordFailed dev-2: %v", err)
+	}
+	if otherDev.ID == first.ID || len(stale) != 0 {
+		t.Fatalf("different device failed row must remain isolated: otherDev=%+v stale=%v", otherDev, stale)
+	}
+
+	// Pre-existing duplicates in DB collapse to 1 latest row and return all stale upload IDs.
+	insertRawSyncRecord(t, s, SyncRecord{
+		ID:                "dup-old-1",
+		UploadID:          "up-dup-old-1",
+		DeviceID:          "dev-1",
+		DeviceName:        "Phone X",
+		Filename:          "IMG_001.jpg",
+		MediaType:         protocol.MediaTypePhoto,
+		OriginalSHA256:    hashA2,
+		Status:            RecordStatusFailed,
+		Destination:       protocol.DestinationApplePhotos,
+		ErrorMessage:      "dup old",
+		CommitRequestJSON: "{}",
+		CreatedAt:         t0.Add(-time.Minute),
+		UpdatedAt:         t0.Add(-time.Minute),
+	})
+	s.now = func() time.Time { return t0.Add(4 * time.Minute) }
+	fifth, stale, err := s.RecordFailed(ctx, "up-4", "dev-1", reqA2, protocol.DestinationApplePhotos, "err 5")
+	if err != nil {
+		t.Fatalf("RecordFailed collapse dup: %v", err)
+	}
+	if fifth.ID != first.ID {
+		t.Fatalf("expected newest row %s kept, got %s", first.ID, fifth.ID)
+	}
+	assertStringSliceEqual(t, "stale after collapsing duplicates", stale, []string{"up-3", "up-dup-old-1"})
+
+	// Empty original_sha256 and empty filename must never wildcard-match.
+	emptyReq := protocol.CommitRequest{
+		MediaType:  protocol.MediaTypePhoto,
+		Filename:   "",
+		TakenAt:    "2026-12-29T09:00:00Z",
+		DeviceName: "Phone X",
+	}
+	e1, stale, err := s.RecordFailed(ctx, "up-empty-1", "dev-empty", emptyReq, protocol.DestinationLocalFolder, "e1")
+	if err != nil || len(stale) != 0 {
+		t.Fatalf("empty record 1: err=%v stale=%v", err, stale)
+	}
+	e2, stale, err := s.RecordFailed(ctx, "up-empty-2", "dev-empty", emptyReq, protocol.DestinationLocalFolder, "e2")
+	if err != nil || len(stale) != 0 || e2.ID == e1.ID {
+		t.Fatalf("empty values must not wildcard: e1=%s e2=%s stale=%v err=%v", e1.ID, e2.ID, stale, err)
+	}
+
+	failed, err := s.FailedRecords(ctx)
+	if err != nil {
+		t.Fatalf("FailedRecords: %v", err)
+	}
+	if len(failed) != 4 {
+		t.Fatalf("expected 4 failed rows (dev-1 IMG_001, dev-2 IMG_001, 2 empty), got %d", len(failed))
+	}
+}
+
+func TestRecordImportedAndRetryCloseOutFailedRows(t *testing.T) {
+	s, _ := openTestStore(t)
+	ctx := context.Background()
+
+	t0 := time.Date(2026, 12, 29, 11, 0, 0, 0, time.UTC)
+	s.now = func() time.Time { return t0 }
+
+	// Seed an existing imported row to verify it is never deleted by closeout.
+	keepImpHash := makeHash("keep-imported")
+	keepImpReq := protocol.CommitRequest{
+		MediaType:      protocol.MediaTypePhoto,
+		Filename:       "IMG_KEEP.jpg",
+		OriginalSHA256: keepImpHash,
+		PayloadSHA256:  keepImpHash,
+		TakenAt:        "2026-12-29T09:00:00Z",
+		DeviceName:     "Phone X",
+	}
+	keepImp, _, err := s.RecordImported(ctx, "dev-1", "up-keep-imp", keepImpReq, protocol.DestinationLocalFolder, false, "")
+	if err != nil {
+		t.Fatalf("seed imported: %v", err)
+	}
+
+	// Case 1: RecordImported closes out failed row matching same original_sha256.
+	h1 := makeHash("closeout-same-hash")
+	f1Req := protocol.CommitRequest{
+		MediaType:      protocol.MediaTypePhoto,
+		Filename:       "IMG_001.jpg",
+		OriginalSHA256: h1,
+		PayloadSHA256:  h1,
+		TakenAt:        "2026-12-29T09:01:00Z",
+		DeviceName:     "Phone X",
+	}
+	if _, _, err := s.RecordFailed(ctx, "up-f1-old", "dev-1", f1Req, protocol.DestinationApplePhotos, "old err"); err != nil {
+		t.Fatalf("RecordFailed f1: %v", err)
+	}
+	// Another device with same filename & different hash stays untouched.
+	hOther := makeHash("closeout-other-dev")
+	otherReq := f1Req
+	otherReq.OriginalSHA256 = hOther
+	otherReq.PayloadSHA256 = hOther
+	otherFail, _, err := s.RecordFailed(ctx, "up-other-dev", "dev-2", otherReq, protocol.DestinationApplePhotos, "other err")
+	if err != nil {
+		t.Fatalf("RecordFailed other dev: %v", err)
+	}
+	// Also seed an extra failed row with the same hash via raw SQL.
+	insertRawSyncRecord(t, s, SyncRecord{
+		ID:                "f1-extra",
+		UploadID:          "up-f1-extra",
+		DeviceID:          "dev-1",
+		DeviceName:        "Phone X",
+		Filename:          "IMG_001_RENAMED.jpg",
+		MediaType:         protocol.MediaTypePhoto,
+		OriginalSHA256:    h1,
+		Status:            RecordStatusFailed,
+		Destination:       protocol.DestinationApplePhotos,
+		ErrorMessage:      "extra",
+		CommitRequestJSON: "{}",
+		CreatedAt:         t0,
+		UpdatedAt:         t0,
+	})
+	// Import with same hash but new filename.
+	imp1Req := f1Req
+	imp1Req.Filename = "IMG_001_FINAL.jpg"
+	_, stale1, err := s.RecordImported(ctx, "dev-1", "up-f1-ok", imp1Req, protocol.DestinationApplePhotos, true, "  degraded reason  ")
+	if err != nil {
+		t.Fatalf("RecordImported case 1: %v", err)
+	}
+	if len(stale1) != 2 {
+		t.Fatalf("expected 2 stale upload IDs from case 1, got %v", stale1)
+	}
+
+	// Case 2: RecordImported closes out failed row matching same (device_id, filename) with new hash.
+	h2Old := makeHash("closeout-hdr-old")
+	h2New := makeHash("closeout-hdr-new")
+	f2Req := protocol.CommitRequest{
+		MediaType:      protocol.MediaTypePhoto,
+		Filename:       "IMG_002.jpg",
+		OriginalSHA256: h2Old,
+		PayloadSHA256:  h2Old,
+		TakenAt:        "2026-12-29T09:02:00Z",
+		DeviceName:     "Phone X",
+	}
+	if _, _, err := s.RecordFailed(ctx, "up-f2-old", "dev-1", f2Req, protocol.DestinationApplePhotos, "old err"); err != nil {
+		t.Fatalf("RecordFailed f2: %v", err)
+	}
+	imp2Req := f2Req
+	imp2Req.OriginalSHA256 = h2New
+	imp2Req.PayloadSHA256 = h2New
+	_, stale2, err := s.RecordImported(ctx, "dev-1", "up-f2-ok", imp2Req, protocol.DestinationApplePhotos, false, "must clear")
+	if err != nil {
+		t.Fatalf("RecordImported case 2: %v", err)
+	}
+	assertStringSliceEqual(t, "stale2", stale2, []string{"up-f2-old"})
+
+	// Case 3: RecordImported matching an existing imported row's filename does not delete the imported row.
+	keepImpReq2 := keepImpReq
+	keepImpReq2.OriginalSHA256 = makeHash("keep-imported-v2")
+	keepImpReq2.PayloadSHA256 = keepImpReq2.OriginalSHA256
+	if _, _, err := s.RecordImported(ctx, "dev-1", "up-keep-v2", keepImpReq2, protocol.DestinationLocalFolder, false, ""); err != nil {
+		t.Fatalf("RecordImported keep v2: %v", err)
+	}
+	if _, err := s.GetRecord(ctx, keepImp.ID); err != nil {
+		t.Fatalf("existing imported row must never be deleted: %v", err)
+	}
+
+	// Case 4: MarkRetrySucceeded deletes other residual failed rows for the same file.
+	h3 := makeHash("retry-closeout")
+	f3Req := protocol.CommitRequest{
+		MediaType:      protocol.MediaTypePhoto,
+		Filename:       "IMG_003.jpg",
+		OriginalSHA256: h3,
+		PayloadSHA256:  h3,
+		TakenAt:        "2026-12-29T09:03:00Z",
+		DeviceName:     "Phone X",
+	}
+	f3Main, _, err := s.RecordFailed(ctx, "up-f3-main", "dev-1", f3Req, protocol.DestinationApplePhotos, "old err")
+	if err != nil {
+		t.Fatalf("RecordFailed f3 main: %v", err)
+	}
+	insertRawSyncRecord(t, s, SyncRecord{
+		ID:                "f3-residual",
+		UploadID:          "up-f3-res",
+		DeviceID:          "dev-1",
+		DeviceName:        "Phone X",
+		Filename:          "IMG_003.jpg",
+		MediaType:         protocol.MediaTypePhoto,
+		OriginalSHA256:    makeHash("retry-closeout-old-hash"),
+		Status:            RecordStatusFailed,
+		Destination:       protocol.DestinationApplePhotos,
+		ErrorMessage:      "residual",
+		CommitRequestJSON: "{}",
+		CreatedAt:         t0.Add(-time.Minute),
+		UpdatedAt:         t0.Add(-time.Minute),
+	})
+	retried, err := s.MarkRetrySucceeded(ctx, f3Main.ID, "dev-1", f3Req, protocol.DestinationApplePhotos, true, "  [parse] degraded  ")
+	if err != nil {
+		t.Fatalf("MarkRetrySucceeded: %v", err)
+	}
+	if retried.Status != RecordStatusImported || !retried.DegradedStatic || retried.ErrorMessage != "[parse] degraded" {
+		t.Fatalf("unexpected retried record: %+v", retried)
+	}
+	if _, err := s.GetRecord(ctx, "f3-residual"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected residual failed row deleted on MarkRetrySucceeded, got %v", err)
+	}
+
+	failed, err := s.FailedRecords(ctx)
+	if err != nil {
+		t.Fatalf("FailedRecords final: %v", err)
+	}
+	if len(failed) != 1 || failed[0].ID != otherFail.ID {
+		t.Fatalf("expected only dev-2 failed row remaining, got %+v", failed)
+	}
+}
+
+func TestDeleteFailedRecordAndMatchingPreserveLedgerAndImported(t *testing.T) {
+	s, _ := openTestStore(t)
+	ctx := context.Background()
+
+	t0 := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	s.now = func() time.Time { return t0 }
+
+	impHash := makeHash("del-guard-imp")
+	impReq := protocol.CommitRequest{
+		MediaType:      protocol.MediaTypePhoto,
+		Filename:       "IMG_IMP.jpg",
+		OriginalSHA256: impHash,
+		PayloadSHA256:  impHash,
+		TakenAt:        "2026-12-29T10:00:00Z",
+		DeviceName:     "Phone X",
+	}
+	impRec, _, err := s.RecordImported(ctx, "dev-1", "up-imp", impReq, protocol.DestinationLocalFolder, false, "")
+	if err != nil {
+		t.Fatalf("RecordImported: %v", err)
+	}
+
+	// DeleteFailedRecord rejects imported and missing records.
+	if _, err := s.DeleteFailedRecord(ctx, impRec.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("DeleteFailedRecord on imported err=%v, want ErrNotFound", err)
+	}
+	if _, err := s.DeleteFailedRecord(ctx, "missing-id"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("DeleteFailedRecord on missing err=%v, want ErrNotFound", err)
+	}
+
+	// DeleteFailedRecord removes the failed record and same-file residual failed rows without touching ledger.
+	failHash := makeHash("del-fail-1")
+	failReq := protocol.CommitRequest{
+		MediaType:      protocol.MediaTypePhoto,
+		Filename:       "IMG_FAIL.jpg",
+		OriginalSHA256: failHash,
+		PayloadSHA256:  failHash,
+		TakenAt:        "2026-12-29T10:01:00Z",
+		DeviceName:     "Phone X",
+	}
+	fRec, _, err := s.RecordFailed(ctx, "up-f-main", "dev-1", failReq, protocol.DestinationApplePhotos, "err")
+	if err != nil {
+		t.Fatalf("RecordFailed: %v", err)
+	}
+	insertRawSyncRecord(t, s, SyncRecord{
+		ID:                "f-res",
+		UploadID:          "up-f-res",
+		DeviceID:          "dev-1",
+		DeviceName:        "Phone X",
+		Filename:          "IMG_FAIL.jpg",
+		MediaType:         protocol.MediaTypePhoto,
+		OriginalSHA256:    makeHash("del-fail-old"),
+		Status:            RecordStatusFailed,
+		Destination:       protocol.DestinationApplePhotos,
+		ErrorMessage:      "old",
+		CommitRequestJSON: "{}",
+		CreatedAt:         t0.Add(-time.Minute),
+		UpdatedAt:         t0.Add(-time.Minute),
+	})
+	deleted, err := s.DeleteFailedRecord(ctx, fRec.ID)
+	if err != nil {
+		t.Fatalf("DeleteFailedRecord: %v", err)
+	}
+	if deleted.ID != fRec.ID || deleted.UploadID != "up-f-main" {
+		t.Fatalf("unexpected deleted record: %+v", deleted)
+	}
+	if _, err := s.GetRecord(ctx, fRec.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected deleted record gone, got %v", err)
+	}
+	if _, err := s.GetRecord(ctx, "f-res"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected residual failed record gone, got %v", err)
+	}
+
+	// DeleteFailedMatching removes matching failed rows, deduplicates upload IDs, ignores empty args, keeps ledger & imported.
+	insertRawSyncRecord(t, s, SyncRecord{
+		ID:                "dm-1",
+		UploadID:          "up-dm-1",
+		DeviceID:          "dev-1",
+		DeviceName:        "Phone X",
+		Filename:          "IMG_IMP.jpg",
+		MediaType:         protocol.MediaTypePhoto,
+		OriginalSHA256:    impHash,
+		Status:            RecordStatusFailed,
+		Destination:       protocol.DestinationApplePhotos,
+		ErrorMessage:      "stale",
+		CommitRequestJSON: "{}",
+		CreatedAt:         t0.Add(-time.Minute),
+		UpdatedAt:         t0.Add(-time.Minute),
+	})
+	insertRawSyncRecord(t, s, SyncRecord{
+		ID:                "dm-2",
+		UploadID:          "up-dm-1",
+		DeviceID:          "dev-1",
+		DeviceName:        "Phone X",
+		Filename:          "IMG_IMP_ALT.jpg",
+		MediaType:         protocol.MediaTypePhoto,
+		OriginalSHA256:    impHash,
+		Status:            RecordStatusFailed,
+		Destination:       protocol.DestinationApplePhotos,
+		ErrorMessage:      "stale dup",
+		CommitRequestJSON: "{}",
+		CreatedAt:         t0.Add(-2 * time.Minute),
+		UpdatedAt:         t0.Add(-2 * time.Minute),
+	})
+	insertRawSyncRecord(t, s, SyncRecord{
+		ID:                "dm-3",
+		UploadID:          "up-dm-3",
+		DeviceID:          "dev-1",
+		DeviceName:        "Phone X",
+		Filename:          "IMG_IMP.jpg",
+		MediaType:         protocol.MediaTypePhoto,
+		OriginalSHA256:    makeHash("dm-hdr"),
+		Status:            RecordStatusFailed,
+		Destination:       protocol.DestinationApplePhotos,
+		ErrorMessage:      "stale hdr",
+		CommitRequestJSON: "{}",
+		CreatedAt:         t0.Add(-3 * time.Minute),
+		UpdatedAt:         t0.Add(-3 * time.Minute),
+	})
+	// Empty filter must delete nothing.
+	none, err := s.DeleteFailedMatching(ctx, "dev-1", "", "")
+	if err != nil || len(none) != 0 {
+		t.Fatalf("DeleteFailedMatching empty got (%v, %v), want empty", none, err)
+	}
+	deletedIDs, err := s.DeleteFailedMatching(ctx, "dev-1", impHash, "IMG_IMP.jpg")
+	if err != nil {
+		t.Fatalf("DeleteFailedMatching: %v", err)
+	}
+	if len(deletedIDs) != 2 {
+		t.Fatalf("expected 2 deduplicated upload IDs, got %v", deletedIDs)
+	}
+	if _, err := s.GetRecord(ctx, impRec.ID); err != nil {
+		t.Fatalf("imported row must remain intact: %v", err)
+	}
+	ok, err := s.HasFingerprint(ctx, impHash)
+	if err != nil || !ok {
+		t.Fatalf("ledger must remain intact: (%v, %v)", ok, err)
+	}
+}
+
+func TestOpenIdempotentSelfHealing(t *testing.T) {
+	s, dbPath := openTestStore(t)
+	ctx := context.Background()
+
+	tBase := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+
+	ledgerHash := makeHash("heal-ledger")
+	if _, _, err := s.RecordBaseline(ctx, "dev-1", []protocol.BaselineItem{{
+		OriginalSHA256: ledgerHash,
+		MediaType:      protocol.MediaTypePhoto,
+		TakenAt:        "2026-12-29T08:00:00Z",
+		Filename:       "IMG_LEDGER.jpg",
+	}}); err != nil {
+		t.Fatalf("seed baseline: %v", err)
+	}
+
+	impHash := makeHash("heal-imported")
+	impReq := protocol.CommitRequest{
+		MediaType:      protocol.MediaTypePhoto,
+		Filename:       "IMG_SHARED.jpg",
+		OriginalSHA256: impHash,
+		PayloadSHA256:  impHash,
+		TakenAt:        "2026-12-29T09:00:00Z",
+		DeviceName:     "Phone X",
+	}
+	insertRawSyncRecord(t, s, SyncRecord{
+		ID:                "imp-existing",
+		UploadID:          "up-imp",
+		DeviceID:          "dev-1",
+		DeviceName:        "Phone X",
+		Filename:          "IMG_SHARED.jpg",
+		MediaType:         protocol.MediaTypePhoto,
+		OriginalSHA256:    impHash,
+		Status:            RecordStatusImported,
+		Destination:       protocol.DestinationApplePhotos,
+		CommitRequestJSON: "{}",
+		CreatedAt:         tBase,
+		UpdatedAt:         tBase,
+	})
+
+	// 1. Failed row already in ledger -> must be removed.
+	insertRawSyncRecord(t, s, SyncRecord{
+		ID:                "fail-in-ledger",
+		UploadID:          "up-1",
+		DeviceID:          "dev-1",
+		DeviceName:        "Phone X",
+		Filename:          "IMG_LEDGER.jpg",
+		MediaType:         protocol.MediaTypePhoto,
+		OriginalSHA256:    ledgerHash,
+		Status:            RecordStatusFailed,
+		Destination:       protocol.DestinationApplePhotos,
+		ErrorMessage:      "stale ledger",
+		CommitRequestJSON: "{}",
+		CreatedAt:         tBase.Add(time.Hour),
+		UpdatedAt:         tBase.Add(time.Hour),
+	})
+	// 2. Failed row matching imported original_sha256 even with newer updated_at -> must be removed.
+	insertRawSyncRecord(t, s, SyncRecord{
+		ID:                "fail-same-imp-hash",
+		UploadID:          "up-2",
+		DeviceID:          "dev-1",
+		DeviceName:        "Phone X",
+		Filename:          "IMG_SHARED_RENAMED.jpg",
+		MediaType:         protocol.MediaTypePhoto,
+		OriginalSHA256:    impHash,
+		Status:            RecordStatusFailed,
+		Destination:       protocol.DestinationApplePhotos,
+		ErrorMessage:      "stale same hash",
+		CommitRequestJSON: "{}",
+		CreatedAt:         tBase.Add(2 * time.Hour),
+		UpdatedAt:         tBase.Add(2 * time.Hour),
+	})
+	// 3. Failed row matching imported (device_id, filename) with updated_at <= imported.updated_at -> must be removed.
+	insertRawSyncRecord(t, s, SyncRecord{
+		ID:                "fail-old-same-name",
+		UploadID:          "up-3",
+		DeviceID:          "dev-1",
+		DeviceName:        "Phone X",
+		Filename:          "IMG_SHARED.jpg",
+		MediaType:         protocol.MediaTypePhoto,
+		OriginalSHA256:    makeHash("heal-old-name"),
+		Status:            RecordStatusFailed,
+		Destination:       protocol.DestinationApplePhotos,
+		ErrorMessage:      "older than import",
+		CommitRequestJSON: "{}",
+		CreatedAt:         tBase,
+		UpdatedAt:         tBase,
+	})
+	// 4. Failed row matching imported (device_id, filename) with DIFFERENT hash and updated_at > imported.updated_at -> MUST BE KEPT.
+	insertRawSyncRecord(t, s, SyncRecord{
+		ID:                "fail-newer-same-name",
+		UploadID:          "up-4",
+		DeviceID:          "dev-1",
+		DeviceName:        "Phone X",
+		Filename:          "IMG_SHARED.jpg",
+		MediaType:         protocol.MediaTypePhoto,
+		OriginalSHA256:    makeHash("heal-new-file-same-name"),
+		Status:            RecordStatusFailed,
+		Destination:       protocol.DestinationApplePhotos,
+		ErrorMessage:      "newer valid failure",
+		CommitRequestJSON: "{}",
+		CreatedAt:         tBase.Add(time.Minute),
+		UpdatedAt:         tBase.Add(time.Minute),
+	})
+	// 5. Duplicate failed rows by original_sha256 -> keep newest only.
+	dupHash := makeHash("heal-dup-hash")
+	insertRawSyncRecord(t, s, SyncRecord{
+		ID:                "dup-hash-old",
+		UploadID:          "up-5",
+		DeviceID:          "dev-1",
+		DeviceName:        "Phone X",
+		Filename:          "A.jpg",
+		MediaType:         protocol.MediaTypePhoto,
+		OriginalSHA256:    dupHash,
+		Status:            RecordStatusFailed,
+		Destination:       protocol.DestinationApplePhotos,
+		ErrorMessage:      "old",
+		CommitRequestJSON: "{}",
+		CreatedAt:         tBase,
+		UpdatedAt:         tBase,
+	})
+	insertRawSyncRecord(t, s, SyncRecord{
+		ID:                "dup-hash-new",
+		UploadID:          "up-6",
+		DeviceID:          "dev-1",
+		DeviceName:        "Phone X",
+		Filename:          "A_NEW.jpg",
+		MediaType:         protocol.MediaTypePhoto,
+		OriginalSHA256:    dupHash,
+		Status:            RecordStatusFailed,
+		Destination:       protocol.DestinationApplePhotos,
+		ErrorMessage:      "new",
+		CommitRequestJSON: "{}",
+		CreatedAt:         tBase.Add(5 * time.Minute),
+		UpdatedAt:         tBase.Add(5 * time.Minute),
+	})
+	// 6. Duplicate failed rows by (device_id, filename) -> keep newest only.
+	insertRawSyncRecord(t, s, SyncRecord{
+		ID:                "dup-name-old",
+		UploadID:          "up-7",
+		DeviceID:          "dev-1",
+		DeviceName:        "Phone X",
+		Filename:          "DUP_NAME.jpg",
+		MediaType:         protocol.MediaTypePhoto,
+		OriginalSHA256:    makeHash("dup-name-old"),
+		Status:            RecordStatusFailed,
+		Destination:       protocol.DestinationApplePhotos,
+		ErrorMessage:      "old name",
+		CommitRequestJSON: "{}",
+		CreatedAt:         tBase,
+		UpdatedAt:         tBase,
+	})
+	insertRawSyncRecord(t, s, SyncRecord{
+		ID:                "dup-name-new",
+		UploadID:          "up-8",
+		DeviceID:          "dev-1",
+		DeviceName:        "Phone X",
+		Filename:          "DUP_NAME.jpg",
+		MediaType:         protocol.MediaTypePhoto,
+		OriginalSHA256:    makeHash("dup-name-new"),
+		Status:            RecordStatusFailed,
+		Destination:       protocol.DestinationApplePhotos,
+		ErrorMessage:      "new name",
+		CommitRequestJSON: "{}",
+		CreatedAt:         tBase.Add(5 * time.Minute),
+		UpdatedAt:         tBase.Add(5 * time.Minute),
+	})
+	// 7. Same filename on another device -> must be kept.
+	insertRawSyncRecord(t, s, SyncRecord{
+		ID:                "other-dev-same-name",
+		UploadID:          "up-9",
+		DeviceID:          "dev-2",
+		DeviceName:        "Phone Y",
+		Filename:          "DUP_NAME.jpg",
+		MediaType:         protocol.MediaTypePhoto,
+		OriginalSHA256:    makeHash("other-dev-dup-name"),
+		Status:            RecordStatusFailed,
+		Destination:       protocol.DestinationApplePhotos,
+		ErrorMessage:      "dev-2 failure",
+		CommitRequestJSON: "{}",
+		CreatedAt:         tBase,
+		UpdatedAt:         tBase,
+	})
+	_ = impReq
+
+	if err := s.Close(); err != nil {
+		t.Fatalf("close dirty store: %v", err)
+	}
+
+	checkHealed := func(label string, st *Store) {
+		t.Helper()
+		failed, err := st.FailedRecords(ctx)
+		if err != nil {
+			t.Fatalf("%s FailedRecords: %v", label, err)
+		}
+		gotIDs := make(map[string]bool, len(failed))
+		for _, r := range failed {
+			gotIDs[r.ID] = true
+		}
+		wantIDs := []string{"fail-newer-same-name", "dup-hash-new", "dup-name-new", "other-dev-same-name"}
+		if len(gotIDs) != len(wantIDs) {
+			t.Fatalf("%s failed IDs=%v, want %v", label, gotIDs, wantIDs)
+		}
+		for _, id := range wantIDs {
+			if !gotIDs[id] {
+				t.Fatalf("%s missing expected kept failed ID %q (got=%v)", label, id, gotIDs)
+			}
+		}
+		if _, err := st.GetRecord(ctx, "imp-existing"); err != nil {
+			t.Fatalf("%s imported row missing: %v", label, err)
+		}
+		if ok, err := st.HasFingerprint(ctx, ledgerHash); err != nil || !ok {
+			t.Fatalf("%s ledger entry missing: (%v, %v)", label, ok, err)
+		}
+	}
+
+	s2, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen 1 failed: %v", err)
+	}
+	checkHealed("first reopen", s2)
+	if err := s2.Close(); err != nil {
+		t.Fatalf("close 2: %v", err)
+	}
+
+	s3, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen 2 failed: %v", err)
+	}
+	defer func() { _ = s3.Close() }()
+	checkHealed("second reopen (idempotent)", s3)
 }
