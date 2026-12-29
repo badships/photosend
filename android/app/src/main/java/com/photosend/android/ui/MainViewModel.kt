@@ -122,7 +122,7 @@ class MainViewModel(
     }
 
     fun pairWithJson(rawPayloadJson: String) {
-        if (_pairingState.value.isSubmitting) return
+        if (_pairingState.value.isSubmitting || _pairingState.value.pairedTargetId != null) return
         val trimmed = rawPayloadJson.trim()
         if (trimmed.isEmpty()) {
             _pairingState.value = PairingUiState(errorMessage = "请输入或扫描配对 JSON")
