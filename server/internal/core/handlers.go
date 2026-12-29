@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -381,11 +382,16 @@ func (e *Engine) handleUploadCommit(w http.ResponseWriter, r *http.Request, dev 
 		return
 	}
 	if err := e.verifyStagedPayloads(status, req); err != nil {
-		if errors.Is(err, errMissingPrimaryFile) {
+		switch {
+		case errors.Is(err, errMissingPrimaryFile):
 			writeError(w, http.StatusNotFound, protocol.ErrorCodeNotFound, "Staged primary file not found")
-			return
+		case errors.Is(err, errMissingCompanionFile):
+			writeError(w, http.StatusNotFound, protocol.ErrorCodeNotFound, "Staged companion file not found")
+		case errors.Is(err, os.ErrNotExist):
+			writeError(w, http.StatusNotFound, protocol.ErrorCodeNotFound, "Staged upload file not found")
+		default:
+			writeError(w, http.StatusUnprocessableEntity, protocol.ErrorCodeChecksumMismatch, err.Error())
 		}
-		writeError(w, http.StatusUnprocessableEntity, protocol.ErrorCodeChecksumMismatch, err.Error())
 		return
 	}
 
@@ -450,13 +456,13 @@ func (e *Engine) verifyStagedPayloads(status staging.SessionStatus, req protocol
 	if status.PrimaryPath == "" {
 		return errMissingPrimaryFile
 	}
+	if req.MediaType == protocol.MediaTypeLivePhotoPair && status.CompanionPath == "" {
+		return errMissingCompanionFile
+	}
 	if err := e.staging.VerifySHA256(status.PrimaryPath, req.PayloadSHA256); err != nil {
 		return fmt.Errorf("primary payload checksum mismatch: %w", err)
 	}
 	if req.MediaType == protocol.MediaTypeLivePhotoPair {
-		if status.CompanionPath == "" {
-			return errMissingCompanionFile
-		}
 		if err := e.staging.VerifySHA256(status.CompanionPath, req.CompanionPayloadSHA256); err != nil {
 			return fmt.Errorf("companion payload checksum mismatch: %w", err)
 		}

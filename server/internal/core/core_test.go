@@ -724,7 +724,7 @@ func TestLivePhotoPairAndBaselineCompanion(t *testing.T) {
 		t.Fatalf("unexpected check resp: %+v", checkResp)
 	}
 
-	// Upload live_photo_pair without companion file -> 422 checksum_mismatch.
+	// Upload live_photo_pair without companion file -> 404 not_found.
 	primaryBytes := []byte("live-primary-heic")
 	companionBytes := []byte("live-companion-mov")
 	pHash := sha256Hex(primaryBytes)
@@ -746,6 +746,26 @@ func TestLivePhotoPairAndBaselineCompanion(t *testing.T) {
 		DeviceName:              "Live Phone",
 	}
 	resp, body = env.doJSON(http.MethodPost, "/api/v1/uploads/up-live/commit", dev.DeviceToken, commitReq)
+	assertErrorCode(t, resp, body, http.StatusNotFound, protocol.ErrorCodeNotFound)
+
+	// Upload live_photo_pair with only companion (missing primary) -> 404 not_found.
+	resp, body = env.uploadBytes(dev.DeviceToken, "up-live-only-comp", protocol.UploadPartCompanion, 0, companionBytes)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("upload companion only: %d %s", resp.StatusCode, string(body))
+	}
+	resp, body = env.doJSON(http.MethodPost, "/api/v1/uploads/up-live-only-comp/commit", dev.DeviceToken, commitReq)
+	assertErrorCode(t, resp, body, http.StatusNotFound, protocol.ErrorCodeNotFound)
+
+	// Upload live_photo_pair with corrupt companion bytes -> 422 checksum_mismatch.
+	resp, body = env.uploadBytes(dev.DeviceToken, "up-live-bad-comp", protocol.UploadPartPrimary, 0, primaryBytes)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("upload primary bad-comp: %d %s", resp.StatusCode, string(body))
+	}
+	resp, body = env.uploadBytes(dev.DeviceToken, "up-live-bad-comp", protocol.UploadPartCompanion, 0, []byte("corrupted-mov"))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("upload bad companion: %d %s", resp.StatusCode, string(body))
+	}
+	resp, body = env.doJSON(http.MethodPost, "/api/v1/uploads/up-live-bad-comp/commit", dev.DeviceToken, commitReq)
 	assertErrorCode(t, resp, body, http.StatusUnprocessableEntity, protocol.ErrorCodeChecksumMismatch)
 
 	// Upload companion and commit successfully.
