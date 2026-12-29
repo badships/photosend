@@ -1,0 +1,50 @@
+# OS & Editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Go / MyGo
+/dist/
+/build/
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.out
+
+# Swift / macOS
+.build/
+.swiftpm/
+DerivedData/
+*.xcworkspace/xcuserdata/
+*.xcodeproj/xcuserdata/
+*.app
+*.dmg
+*.pkg
+
+# Android / Gradle / Kotlin
+.gradle/
+local.properties
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+android/build/
+android/*/build/
+captures/
+
+# Local runtime & secrets
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.jks
+*.keystore
+.env
+.env.*
