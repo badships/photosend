@@ -397,6 +397,8 @@ type fakeBackend struct {
 	setDestCalls  []setDestCall
 	revokedIDs    []string
 	retriedIDs    []string
+	dismissedIDs  []string
+	dismissErr    error
 	quitCalled    int
 	tokenRot      int
 
@@ -468,6 +470,33 @@ func (f *fakeBackend) RetryFailed(_ context.Context, recordID string) (store.Syn
 		}
 	}
 	return store.SyncRecord{}, store.ErrNotFound
+}
+
+func (f *fakeBackend) DismissFailed(_ context.Context, recordID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.dismissedIDs = append(f.dismissedIDs, recordID)
+	if f.dismissErr != nil {
+		return f.dismissErr
+	}
+	for i := range f.records {
+		if f.records[i].ID == recordID {
+			if f.records[i].Status != store.RecordStatusFailed {
+				return store.ErrNotFound
+			}
+			f.records = append(f.records[:i], f.records[i+1:]...)
+			return nil
+		}
+	}
+	return store.ErrNotFound
+}
+
+func (f *fakeBackend) snapshotDismissedIDs() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]string, len(f.dismissedIDs))
+	copy(out, f.dismissedIDs)
+	return out
 }
 
 func (f *fakeBackend) PairingPayload(lanHost, tailscaleHost string, port int) (protocol.PairingPayload, error) {
@@ -1418,11 +1447,30 @@ func TestLongFilenameLayoutBoundsNoOverflowOrOverlap(t *testing.T) {
 	if !ok {
 		t.Fatalf("retry button not found, texts=%q", tt.Texts())
 	}
+	dismissRect, ok := tt.Find("忽略 " + failedName)
+	if !ok {
+		t.Fatalf("dismiss button not found, texts=%q", tt.Texts())
+	}
 	if right := failedRect.X + failedRect.W; right > float32(flyoutWidth) {
 		t.Errorf("failed filename overflows flyout right edge: rect=%+v right=%.1f > %d", failedRect, right, flyoutWidth)
 	}
+	if right := retryRect.X + retryRect.W; right > float32(flyoutWidth) {
+		t.Errorf("retry button overflows flyout right edge: rect=%+v right=%.1f > %d", retryRect, right, flyoutWidth)
+	}
+	if right := dismissRect.X + dismissRect.W; right > float32(flyoutWidth) {
+		t.Errorf("dismiss button overflows flyout right edge: rect=%+v right=%.1f > %d", dismissRect, right, flyoutWidth)
+	}
 	if inter := failedRect.Intersect(retryRect); !inter.Empty() {
 		t.Errorf("failed filename overlaps retry button: fn=%+v retry=%+v intersect=%+v", failedRect, retryRect, inter)
+	}
+	if inter := failedRect.Intersect(dismissRect); !inter.Empty() {
+		t.Errorf("failed filename overlaps dismiss button: fn=%+v dismiss=%+v intersect=%+v", failedRect, dismissRect, inter)
+	}
+	if inter := retryRect.Intersect(dismissRect); !inter.Empty() {
+		t.Errorf("retry button overlaps dismiss button: retry=%+v dismiss=%+v intersect=%+v", retryRect, dismissRect, inter)
+	}
+	if retryRect.Y >= dismissRect.Y {
+		t.Errorf("expected retry button above dismiss button: retry=%+v dismiss=%+v", retryRect, dismissRect)
 	}
 
 	importedRect, ok := tt.Find(importedName)
@@ -1670,6 +1718,244 @@ func TestDegradedStaticRecordReasonDisplay(t *testing.T) {
 		}
 		if tt.HasText("降级原因：") {
 			t.Fatalf("must not render empty degraded reason subline, texts=%q", tt.Texts())
+		}
+	})
+}
+
+func TestFailedRecordDismissFlow(t *testing.T) {
+	now := time.Unix(1_000_000, 0).UTC()
+	cfg := persistedConfig{
+		Destination:     protocol.DestinationApplePhotos,
+		LocalFolderPath: "/tmp/photosend-dir",
+	}
+
+	t.Run("dismiss removes failed card shows notice and keeps degraded record intact", func(t *testing.T) {
+		fb := newFakeBackend()
+		fb.activeDest = protocol.DestinationApplePhotos
+		fb.todayCount = 1
+		fb.devices = []store.Device{
+			{DeviceID: "dev-1", DeviceName: "Phone X", LastSeenAt: now},
+		}
+		fb.records = []store.SyncRecord{
+			{
+				ID:           "rec-fail-1",
+				Filename:     "IMG_001.jpg",
+				DeviceName:   "Phone X",
+				MediaType:    protocol.MediaTypePhoto,
+				Status:       store.RecordStatusFailed,
+				Destination:  protocol.DestinationApplePhotos,
+				ErrorMessage: "写入超时",
+				UpdatedAt:    now,
+			},
+			{
+				ID:             "rec-degraded-1",
+				Filename:       "MVIMG_002.jpg",
+				DeviceName:     "Phone X",
+				MediaType:      protocol.MediaTypeMotionPhoto,
+				Status:         store.RecordStatusImported,
+				Destination:    protocol.DestinationApplePhotos,
+				DegradedStatic: true,
+				ErrorMessage:   "video track missing",
+				UpdatedAt:      now,
+			},
+		}
+
+		_, tt := newPanelTester(t, fb, cfg, "", now)
+
+		if !tt.HasText("IMG_001.jpg") || !tt.HasText("重试") || !tt.HasText("忽略") {
+			t.Fatalf("expected failed record with 重试 and 忽略 buttons, texts=%q", tt.Texts())
+		}
+		if err := tt.Click("忽略 IMG_001.jpg"); err != nil {
+			t.Fatalf("click 忽略 IMG_001.jpg: %v", err)
+		}
+		tt.Frame()
+
+		if ids := fb.snapshotDismissedIDs(); len(ids) != 1 || ids[0] != "rec-fail-1" {
+			t.Fatalf("dismissedIDs=%v, want [rec-fail-1]", ids)
+		}
+		if !tt.HasText("已忽略失败记录") {
+			t.Fatalf("expected notice 已忽略失败记录, texts=%q", tt.Texts())
+		}
+		if tt.HasText("IMG_001.jpg") || tt.HasText("写入超时") {
+			t.Fatalf("expected dismissed failed card removed, texts=%q", tt.Texts())
+		}
+		if !tt.HasText("MVIMG_002.jpg") || !tt.HasText("降级静图") || !tt.HasText("降级原因：video track missing") {
+			t.Fatalf("degraded imported record must remain unaffected, texts=%q", tt.Texts())
+		}
+		tt.Advance(3 * time.Second)
+	})
+
+	t.Run("dismiss error keeps card and displays error banner", func(t *testing.T) {
+		fb := newFakeBackend()
+		fb.activeDest = protocol.DestinationApplePhotos
+		fb.dismissErr = errors.New("database locked")
+		fb.devices = []store.Device{
+			{DeviceID: "dev-1", DeviceName: "Phone X", LastSeenAt: now},
+		}
+		fb.records = []store.SyncRecord{
+			{
+				ID:           "rec-fail-err",
+				Filename:     "IMG_003.jpg",
+				DeviceName:   "Phone X",
+				MediaType:    protocol.MediaTypePhoto,
+				Status:       store.RecordStatusFailed,
+				Destination:  protocol.DestinationApplePhotos,
+				ErrorMessage: "disk full",
+				UpdatedAt:    now,
+			},
+		}
+
+		_, tt := newPanelTester(t, fb, cfg, "", now)
+		if err := tt.Click("忽略 IMG_003.jpg"); err != nil {
+			t.Fatalf("click 忽略 IMG_003.jpg: %v", err)
+		}
+		tt.Frame()
+
+		if !tt.HasText("忽略失败：database locked") {
+			t.Fatalf("expected dismiss error banner, texts=%q", tt.Texts())
+		}
+		if !tt.HasText("IMG_003.jpg") || !tt.HasText("disk full") {
+			t.Fatalf("failed record must remain visible on dismiss error, texts=%q", tt.Texts())
+		}
+	})
+
+	t.Run("reentrancy guard disables retry and dismiss during in-flight action", func(t *testing.T) {
+		fb := newFakeBackend()
+		fb.activeDest = protocol.DestinationApplePhotos
+		fb.devices = []store.Device{
+			{DeviceID: "dev-1", DeviceName: "Phone X", LastSeenAt: now},
+		}
+		fb.records = []store.SyncRecord{
+			{
+				ID:           "rec-fail-a",
+				Filename:     "IMG_004.jpg",
+				DeviceName:   "Phone X",
+				MediaType:    protocol.MediaTypePhoto,
+				Status:       store.RecordStatusFailed,
+				Destination:  protocol.DestinationApplePhotos,
+				ErrorMessage: "err a",
+				UpdatedAt:    now,
+			},
+			{
+				ID:           "rec-fail-b",
+				Filename:     "IMG_005.jpg",
+				DeviceName:   "Phone X",
+				MediaType:    protocol.MediaTypePhoto,
+				Status:       store.RecordStatusFailed,
+				Destination:  protocol.DestinationApplePhotos,
+				ErrorMessage: "err b",
+				UpdatedAt:    now,
+			},
+		}
+
+		m, tt := newPanelTester(t, fb, cfg, "", now)
+
+		var pending []func()
+		m.runAsync = func(fn func()) {
+			pending = append(pending, fn)
+		}
+
+		// Start dismissing rec-fail-a and hold async completion.
+		if err := tt.Click("忽略 IMG_004.jpg"); err != nil {
+			t.Fatalf("click 忽略 IMG_004.jpg: %v", err)
+		}
+		tt.Frame()
+		if !tt.HasText("忽略中…") {
+			t.Fatalf("expected 忽略中… while dismissing, texts=%q", tt.Texts())
+		}
+		// Clicking other row's retry or dismiss while dismissing must be blocked.
+		_ = tt.Click("重试 IMG_005.jpg")
+		_ = tt.Click("忽略 IMG_005.jpg")
+		m.retryRecord(nil, "rec-fail-b")
+		m.dismissRecord(nil, "rec-fail-b")
+		if len(pending) != 1 {
+			t.Fatalf("expected reentrant retry/dismiss blocked, pending=%d want 1", len(pending))
+		}
+
+		// Finish dismiss (includes follow-up refresh).
+		for len(pending) > 0 {
+			fn := pending[0]
+			pending = pending[1:]
+			fn()
+			tt.Frame()
+		}
+		tt.Frame()
+		if tt.HasText("IMG_004.jpg") || !tt.HasText("IMG_005.jpg") {
+			t.Fatalf("expected only rec-fail-a removed, texts=%q", tt.Texts())
+		}
+		if ids := fb.snapshotDismissedIDs(); len(ids) != 1 || ids[0] != "rec-fail-a" {
+			t.Fatalf("dismissedIDs=%v, want [rec-fail-a]", ids)
+		}
+		if len(fb.retriedIDs) != 0 {
+			t.Fatalf("retriedIDs=%v, want empty", fb.retriedIDs)
+		}
+
+		// Start retrying rec-fail-b and verify dismiss is blocked during retry.
+		if err := tt.Click("重试 IMG_005.jpg"); err != nil {
+			t.Fatalf("click 重试 IMG_005.jpg: %v", err)
+		}
+		tt.Frame()
+		if !tt.HasText("重试中…") {
+			t.Fatalf("expected 重试中… while retrying, texts=%q", tt.Texts())
+		}
+		_ = tt.Click("忽略 IMG_005.jpg")
+		m.dismissRecord(nil, "rec-fail-b")
+		if len(pending) != 1 {
+			t.Fatalf("expected dismiss blocked during retry, pending=%d want 1", len(pending))
+		}
+		for len(pending) > 0 {
+			fn := pending[0]
+			pending = pending[1:]
+			fn()
+			tt.Frame()
+		}
+		tt.Advance(3 * time.Second)
+	})
+
+	t.Run("background EventRecordDismissed refreshes list", func(t *testing.T) {
+		fb := newFakeBackend()
+		fb.activeDest = protocol.DestinationApplePhotos
+		fb.devices = []store.Device{
+			{DeviceID: "dev-1", DeviceName: "Phone X", LastSeenAt: now},
+		}
+		fb.records = []store.SyncRecord{
+			{
+				ID:           "rec-fail-bg",
+				Filename:     "IMG_006.jpg",
+				DeviceName:   "Phone X",
+				MediaType:    protocol.MediaTypePhoto,
+				Status:       store.RecordStatusFailed,
+				Destination:  protocol.DestinationApplePhotos,
+				ErrorMessage: "old failure",
+				UpdatedAt:    now,
+			},
+		}
+
+		_, tt := newPanelTester(t, fb, cfg, "", now)
+		if !tt.HasText("IMG_006.jpg") {
+			t.Fatalf("expected failed record initially visible, texts=%q", tt.Texts())
+		}
+
+		fb.mu.Lock()
+		fb.records = nil
+		fb.mu.Unlock()
+
+		done := make(chan struct{})
+		go func() {
+			fb.emit(core.Event{
+				Type:   core.EventRecordDismissed,
+				Record: &store.SyncRecord{ID: "rec-fail-bg"},
+			})
+			close(done)
+		}()
+		<-done
+		tt.Frame()
+
+		if tt.HasText("IMG_006.jpg") {
+			t.Fatalf("expected EventRecordDismissed to refresh and clear card, texts=%q", tt.Texts())
+		}
+		if !tt.HasText("暂无同步记录") {
+			t.Fatalf("expected empty state after last record dismissed, texts=%q", tt.Texts())
 		}
 	})
 }

@@ -50,6 +50,7 @@ type receiverBackend interface {
 	RecentRecords(ctx context.Context, limit int) ([]store.SyncRecord, error)
 	RevokeDevice(ctx context.Context, deviceID string) error
 	RetryFailed(ctx context.Context, recordID string) (store.SyncRecord, error)
+	DismissFailed(ctx context.Context, recordID string) error
 	PairingPayload(lanHost, tailscaleHost string, port int) (protocol.PairingPayload, error)
 	RotatePairingToken() (string, error)
 	SetDestination(kind protocol.DestinationKind, localDir string, deviceSubdirs bool) error
@@ -114,6 +115,7 @@ type panelModel struct {
 	devices            *ui.Signal[[]store.Device]
 	records            *ui.Signal[[]store.SyncRecord]
 	retryingID         *ui.Signal[string]
+	dismissingID       *ui.Signal[string]
 	errorMsg           *ui.Signal[string]
 	noticeMsg          *ui.Signal[string]
 	openAtLogin        *ui.Signal[bool]
@@ -160,6 +162,7 @@ func newPanelModel(backend receiverBackend, cfg persistedConfig, detectedLAN, in
 		devices:             ui.NewSignalFunc([]store.Device{}, equalDeviceSlices),
 		records:             ui.NewSignalFunc([]store.SyncRecord{}, equalRecordSlices),
 		retryingID:          ui.NewSignal(""),
+		dismissingID:        ui.NewSignal(""),
 		errorMsg:            ui.NewSignal(""),
 		noticeMsg:           ui.NewSignal(""),
 		openAtLogin:         ui.NewSignal(false),
@@ -798,7 +801,7 @@ func (m *panelModel) revokeDevice(c *ui.Context, deviceID string) {
 }
 
 func (m *panelModel) retryRecord(c *ui.Context, recordID string) {
-	if m.retryingID.Peek() != "" {
+	if m.retryingID.Peek() != "" || m.dismissingID.Peek() != "" {
 		return
 	}
 	m.retryingID.Set(recordID)
@@ -811,6 +814,26 @@ func (m *panelModel) retryRecord(c *ui.Context, recordID string) {
 			} else {
 				m.errorMsg.Set("")
 				m.showNotice(c, "重试成功")
+			}
+			m.refresh(c, false)
+		})
+	})
+}
+
+func (m *panelModel) dismissRecord(c *ui.Context, recordID string) {
+	if m.retryingID.Peek() != "" || m.dismissingID.Peek() != "" {
+		return
+	}
+	m.dismissingID.Set(recordID)
+	m.runAsync(func() {
+		err := m.backend.DismissFailed(context.Background(), recordID)
+		c.Post(func() {
+			m.dismissingID.Set("")
+			if err != nil {
+				m.setError("忽略失败：" + err.Error())
+			} else {
+				m.errorMsg.Set("")
+				m.showNotice(c, "已忽略失败记录")
 			}
 			m.refresh(c, false)
 		})

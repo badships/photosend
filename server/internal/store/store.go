@@ -189,6 +189,17 @@ func configureAndMigrate(ctx context.Context, db *sql.DB) error {
 	if _, err := db.ExecContext(ctx, schemaSQL); err != nil {
 		return fmt.Errorf("store: migrate schema: %w", err)
 	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("store: begin reconcile tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := reconcileFailedRecordsTx(ctx, tx); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: commit reconcile tx: %w", err)
+	}
 	return nil
 }
 
