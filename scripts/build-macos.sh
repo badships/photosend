@@ -102,9 +102,33 @@ if grep -q "^Authority=" <<<"${SIGN_INFO}"; then
   exit 1
 fi
 
+ENTITLEMENTS_PLIST="${TMP_OUT}/entitlements.plist"
+ENTITLEMENTS_ERR="${TMP_OUT}/entitlements.err"
+if ! codesign -d --entitlements - --xml "${DEST_APP}" >"${ENTITLEMENTS_PLIST}" 2>"${ENTITLEMENTS_ERR}"; then
+  echo "ERROR: codesign -d --entitlements failed for ${DEST_APP}:" >&2
+  cat "${ENTITLEMENTS_ERR}" >&2
+  exit 1
+fi
+if [[ ! -s "${ENTITLEMENTS_PLIST}" ]]; then
+  echo "ERROR: Extracted entitlements XML is empty for ${DEST_APP}" >&2
+  exit 1
+fi
+
+EXPECTED_ENTITLEMENT_KEY="com.apple.security.personal-information.photos-library"
+ENTITLEMENT_VAL=""
+if ! ENTITLEMENT_VAL="$(/usr/libexec/PlistBuddy -c "Print :${EXPECTED_ENTITLEMENT_KEY}" "${ENTITLEMENTS_PLIST}" 2>/dev/null)"; then
+  echo "ERROR: Codesign entitlements missing required key: ${EXPECTED_ENTITLEMENT_KEY}" >&2
+  exit 1
+fi
+if [[ "${ENTITLEMENT_VAL}" != "true" ]]; then
+  echo "ERROR: Codesign entitlement ${EXPECTED_ENTITLEMENT_KEY} must be true, got: ${ENTITLEMENT_VAL}" >&2
+  exit 1
+fi
+
 echo "==> Build and verification succeeded:"
 echo "    App:    ${DEST_APP}"
 echo "    Binary: ${MAIN_BIN}"
 echo "    Dylib:  ${SWIFT_DYLIB}"
 echo "    Plist:  ${INFO_PLIST} (CFBundleIdentifier=${EXPECTED_BUNDLE_ID}, LSUIElement=true, usage descriptions non-empty)"
 echo "    Sign:   codesign --verify --deep --strict OK; Signature=adhoc verified (no Authority)"
+echo "    Ents:   ${EXPECTED_ENTITLEMENT_KEY}=true verified"

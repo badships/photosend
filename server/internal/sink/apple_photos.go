@@ -3,6 +3,7 @@ package sink
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/badships/photosend/server/internal/protocol"
 	"github.com/badships/photosend/server/native/applephotos"
@@ -12,7 +13,13 @@ import (
 // narrow interface so ApplePhotosSink can be unit-tested without macOS Photos
 // permissions or a real .dylib.
 type applePhotosImporter interface {
+	AuthorizationStatus(ctx context.Context) (applephotos.AuthorizationStatus, error)
+	RequestAuthorization(ctx context.Context) (applephotos.AuthorizationStatus, error)
 	Ingest(ctx context.Context, req applephotos.IngestRequest) (applephotos.IngestResponse, error)
+}
+
+var newApplePhotosImporter = func() (applePhotosImporter, error) {
+	return applephotos.NewImporter()
 }
 
 // ApplePhotosSink persists uploaded media silently into Apple Photos on macOS
@@ -25,7 +32,7 @@ type ApplePhotosSink struct {
 // NewApplePhotosSink initializes an ApplePhotosSink backed by the platform's
 // native PhotoKit importer.
 func NewApplePhotosSink() (*ApplePhotosSink, error) {
-	imp, err := applephotos.NewImporter()
+	imp, err := newApplePhotosImporter()
 	if err != nil {
 		return nil, err
 	}
@@ -39,6 +46,64 @@ func newApplePhotosSinkWithImporter(imp applePhotosImporter) (*ApplePhotosSink, 
 		return nil, errors.New("apple photos importer must not be nil")
 	}
 	return &ApplePhotosSink{importer: imp}, nil
+}
+
+// CheckApplePhotosAuthorization returns the current Photos library
+// authorization status without prompting the user. On unsupported platforms
+// (such as Linux), it returns errors.ErrUnsupported.
+func CheckApplePhotosAuthorization(ctx context.Context) (applephotos.AuthorizationStatus, error) {
+	if ctx == nil {
+		return "", errors.New("context must not be nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	s, err := NewApplePhotosSink()
+	if err != nil {
+		return "", err
+	}
+	return s.AuthorizationStatus(ctx)
+}
+
+// RequestApplePhotosAuthorization prompts the user for read-write Photos
+// library access if undecided and returns the resulting authorization status.
+// On unsupported platforms (such as Linux), it returns errors.ErrUnsupported.
+func RequestApplePhotosAuthorization(ctx context.Context) (applephotos.AuthorizationStatus, error) {
+	if ctx == nil {
+		return "", errors.New("context must not be nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	s, err := NewApplePhotosSink()
+	if err != nil {
+		return "", err
+	}
+	return s.RequestAuthorization(ctx)
+}
+
+// AuthorizationStatus returns the current Photos library authorization status
+// without prompting the user.
+func (s *ApplePhotosSink) AuthorizationStatus(ctx context.Context) (applephotos.AuthorizationStatus, error) {
+	if ctx == nil {
+		return "", errors.New("context must not be nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	return s.importer.AuthorizationStatus(ctx)
+}
+
+// RequestAuthorization prompts the user for read-write Photos library access
+// if undecided and returns the resulting authorization status.
+func (s *ApplePhotosSink) RequestAuthorization(ctx context.Context) (applephotos.AuthorizationStatus, error) {
+	if ctx == nil {
+		return "", errors.New("context must not be nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	return s.importer.RequestAuthorization(ctx)
 }
 
 // Kind implements Destination.
@@ -81,7 +146,14 @@ func (s *ApplePhotosSink) Ingest(ctx context.Context, in IngestInput) (IngestRes
 
 	resp, err := s.importer.Ingest(ctx, req)
 	if err != nil {
-		return IngestResult{}, err
+		if errors.Is(err, applephotos.ErrPermissionDenied) ||
+			errors.Is(err, applephotos.ErrInvalidInput) ||
+			errors.Is(err, context.Canceled) ||
+			errors.Is(err, context.DeadlineExceeded) ||
+			errors.Is(err, applephotos.ErrImportFailed) {
+			return IngestResult{}, err
+		}
+		return IngestResult{}, fmt.Errorf("%w: %w", applephotos.ErrImportFailed, err)
 	}
 
 	// Sender-stripped motion photos are intentional static imports, never

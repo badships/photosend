@@ -29,6 +29,17 @@ const (
 	MediaTypeLivePhotoPair MediaType = "live_photo_pair"
 )
 
+// AuthorizationStatus mirrors PHAuthorizationStatus for the native module boundary.
+type AuthorizationStatus string
+
+const (
+	AuthorizationStatusNotDetermined AuthorizationStatus = "not_determined"
+	AuthorizationStatusAuthorized    AuthorizationStatus = "authorized"
+	AuthorizationStatusLimited       AuthorizationStatus = "limited"
+	AuthorizationStatusDenied        AuthorizationStatus = "denied"
+	AuthorizationStatusRestricted    AuthorizationStatus = "restricted"
+)
+
 // GPS holds optional WGS-84 capture coordinates passed to PhotoKit.
 type GPS struct {
 	Latitude  float64
@@ -60,6 +71,14 @@ type IngestResponse struct {
 //
 //mygo:native
 type Importer interface {
+	// AuthorizationStatus returns the current Photos library authorization
+	// status without prompting the user.
+	AuthorizationStatus(ctx context.Context) (AuthorizationStatus, error)
+
+	// RequestAuthorization prompts the user for read-write Photos library
+	// access if undecided and returns the resulting authorization status.
+	RequestAuthorization(ctx context.Context) (AuthorizationStatus, error)
+
 	// Ingest imports the media described by req without modifying or deleting
 	// the caller's staged source files.
 	Ingest(ctx context.Context, req IngestRequest) (IngestResponse, error)

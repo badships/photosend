@@ -3,6 +3,7 @@
   "identifier": "io.photosend.receiver",
   "version": "0.1.0",
   "macos": {
+    "entitlements": "entitlements.plist",
     "infoPlist": {
       "LSUIElement": true,
       "NSPhotoLibraryUsageDescription": "PhotoSend needs access to your Photo Library to silently import synced photos, videos, and Live Photos into the PhotoSend album.",
