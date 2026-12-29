@@ -362,7 +362,20 @@ enum MediaImportPlanner {
     struct ImportPlan: Equatable, Sendable {
         let kind: ImportKind
         let degradedStatic: Bool
+        let degradeReason: String?
         let fallbackStaticPhoto: StagedInput?
+
+        init(
+            kind: ImportKind,
+            degradedStatic: Bool,
+            degradeReason: String? = nil,
+            fallbackStaticPhoto: StagedInput?
+        ) {
+            self.kind = kind
+            self.degradedStatic = degradedStatic
+            self.degradeReason = degradeReason
+            self.fallbackStaticPhoto = fallbackStaticPhoto
+        }
     }
 
     static func prepare(
@@ -412,15 +425,23 @@ enum MediaImportPlanner {
                         uniformTypeIdentifier: stagedPrimary.uniformTypeIdentifier
                     ),
                     degradedStatic: false,
+                    degradeReason: nil,
                     fallbackStaticPhoto: nil
                 )
             }
-            var fallback = stagedPrimary
+            let extracted: ExtractedMotionPhoto
             do {
-                guard let extracted = try MotionPhotoParser.parseAndExtract(
+                switch try MotionPhotoParser.parseAndExtractWithReason(
                     fileURL: stagedPrimary.url,
                     workingDirectory: workingDirectory
-                ) else {
+                ) {
+                case .extracted(let parsed):
+                    extracted = parsed
+                case .unknown(let reason):
+                    let degradeReason = PhotoKitImportError(
+                        stage: .motionPhotoParse,
+                        detail: reason
+                    ).errorDescription
                     return ImportPlan(
                         kind: .staticPhoto(
                             url: stagedPrimary.url,
@@ -428,26 +449,46 @@ enum MediaImportPlanner {
                             uniformTypeIdentifier: stagedPrimary.uniformTypeIdentifier
                         ),
                         degradedStatic: true,
+                        degradeReason: degradeReason,
                         fallbackStaticPhoto: nil
                     )
                 }
-
-                let extractedUTI: String = {
-                    switch extracted.layout.primaryContainer {
-                    case .jpeg: return UTType.jpeg.identifier
-                    case .heic: return UTType.heic.identifier
-                    }
-                }()
-                let extractedFilename = MediaTypeResolver.normalizedFilename(
-                    from: stagedPrimary.originalFilename,
-                    resolvedExtension: extracted.layout.primaryFileExtension
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                let degradeReason = PhotoKitImportError(
+                    stage: .motionPhotoParse,
+                    underlying: error
+                ).errorDescription
+                return ImportPlan(
+                    kind: .staticPhoto(
+                        url: stagedPrimary.url,
+                        filename: stagedPrimary.originalFilename,
+                        uniformTypeIdentifier: stagedPrimary.uniformTypeIdentifier
+                    ),
+                    degradedStatic: true,
+                    degradeReason: degradeReason,
+                    fallbackStaticPhoto: nil
                 )
-                fallback = StagedInput(
-                    url: extracted.primaryURL,
-                    originalFilename: extractedFilename,
-                    uniformTypeIdentifier: extractedUTI
-                )
+            }
 
+            let extractedUTI: String = {
+                switch extracted.layout.primaryContainer {
+                case .jpeg: return UTType.jpeg.identifier
+                case .heic: return UTType.heic.identifier
+                }
+            }()
+            let extractedFilename = MediaTypeResolver.normalizedFilename(
+                from: stagedPrimary.originalFilename,
+                resolvedExtension: extracted.layout.primaryFileExtension
+            )
+            let fallback = StagedInput(
+                url: extracted.primaryURL,
+                originalFilename: extractedFilename,
+                uniformTypeIdentifier: extractedUTI
+            )
+
+            do {
                 let assembled = try await LivePhotoAssembler.assemble(
                     photoURL: extracted.primaryURL,
                     videoURL: extracted.videoURL,
@@ -465,11 +506,16 @@ enum MediaImportPlanner {
                         videoUTI: UTType.quickTimeMovie.identifier
                     ),
                     degradedStatic: false,
+                    degradeReason: nil,
                     fallbackStaticPhoto: fallback
                 )
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
+                let degradeReason = PhotoKitImportError(
+                    stage: .assembleLivePhoto,
+                    underlying: error
+                ).errorDescription
                 return ImportPlan(
                     kind: .staticPhoto(
                         url: fallback.url,
@@ -477,6 +523,7 @@ enum MediaImportPlanner {
                         uniformTypeIdentifier: fallback.uniformTypeIdentifier
                     ),
                     degradedStatic: true,
+                    degradeReason: degradeReason,
                     fallbackStaticPhoto: nil
                 )
             }
@@ -510,11 +557,16 @@ enum MediaImportPlanner {
                         videoUTI: UTType.quickTimeMovie.identifier
                     ),
                     degradedStatic: false,
+                    degradeReason: nil,
                     fallbackStaticPhoto: stagedPrimary
                 )
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
+                let degradeReason = PhotoKitImportError(
+                    stage: .assembleLivePhoto,
+                    underlying: error
+                ).errorDescription
                 return ImportPlan(
                     kind: .staticPhoto(
                         url: stagedPrimary.url,
@@ -522,6 +574,7 @@ enum MediaImportPlanner {
                         uniformTypeIdentifier: stagedPrimary.uniformTypeIdentifier
                     ),
                     degradedStatic: true,
+                    degradeReason: degradeReason,
                     fallbackStaticPhoto: nil
                 )
             }
@@ -615,6 +668,17 @@ struct PhotoAssetCreationSpec: Equatable, Sendable {
 struct PhotoCommitResult: Equatable, Sendable {
     let localIdentifier: String
     let degradedStatic: Bool
+    let degradeReason: String?
+
+    init(
+        localIdentifier: String,
+        degradedStatic: Bool,
+        degradeReason: String? = nil
+    ) {
+        self.localIdentifier = localIdentifier
+        self.degradedStatic = degradedStatic
+        self.degradeReason = degradeReason
+    }
 }
 
 protocol PhotoLibraryClient: Sendable {
@@ -766,6 +830,7 @@ final class PhotoKitImporter: Importer {
         let result = try await committer.commit(plan: plan, req: req)
         return IngestResponse(
             degradedStatic: result.degradedStatic,
+            degradeReason: result.degradedStatic ? (result.degradeReason ?? "") : "",
             assetLocalIdentifier: result.localIdentifier
         )
     }
@@ -831,6 +896,7 @@ actor PhotoKitCommitter {
         let primarySpec = Self.makeSpec(kind: plan.kind, req: req)
         let localIdentifier: String
         var degradedOnCommit = false
+        var degradeReason: String? = plan.degradedStatic ? plan.degradeReason : nil
 
         do {
             localIdentifier = try await client.createAsset(primarySpec)
@@ -857,6 +923,10 @@ actor PhotoKitCommitter {
                 do {
                     localIdentifier = try await client.createAsset(fallbackSpec)
                     degradedOnCommit = true
+                    degradeReason = PhotoKitImportError(
+                        stage: .performChanges,
+                        underlying: error
+                    ).errorDescription
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch let fallbackError {
@@ -876,9 +946,11 @@ actor PhotoKitCommitter {
 
         await enqueueAlbumAdd(localIdentifier: localIdentifier)
 
+        let degradedStatic = plan.degradedStatic || degradedOnCommit
         return PhotoCommitResult(
             localIdentifier: localIdentifier,
-            degradedStatic: plan.degradedStatic || degradedOnCommit
+            degradedStatic: degradedStatic,
+            degradeReason: degradedStatic ? degradeReason : nil
         )
     }
 

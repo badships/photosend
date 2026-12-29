@@ -802,9 +802,10 @@ type flakySink struct {
 	failErr  error
 	calls    atomic.Int32
 	delegate sink.Destination
-	gate     chan struct{}
-	entered  chan struct{}
-	degraded bool
+	gate          chan struct{}
+	entered       chan struct{}
+	degraded      bool
+	degradeReason string
 }
 
 func (s *flakySink) Kind() protocol.DestinationKind {
@@ -825,6 +826,7 @@ func (s *flakySink) Ingest(ctx context.Context, in sink.IngestInput) (sink.Inges
 	s.mu.Lock()
 	err := s.failErr
 	degraded := s.degraded
+	degradeReason := s.degradeReason
 	s.mu.Unlock()
 	if err != nil {
 		return sink.IngestResult{}, err
@@ -838,9 +840,10 @@ func (s *flakySink) Ingest(ctx context.Context, in sink.IngestInput) (sink.Inges
 		if degraded {
 			res.DegradedStatic = true
 		}
+		res.DegradeReason = degradeReason
 		return res, nil
 	}
-	return sink.IngestResult{Destination: s.kind, DegradedStatic: degraded}, nil
+	return sink.IngestResult{Destination: s.kind, DegradedStatic: degraded, DegradeReason: degradeReason}, nil
 }
 
 func TestIngestFailureRetrySetDestinationAndEvents(t *testing.T) {
@@ -1225,6 +1228,223 @@ func TestApplePhotosErrorDetailPassthroughOnCommitAndRetry(t *testing.T) {
 	}
 	if _, err := env.staging.Status(uploadID); err != nil {
 		t.Fatalf("expected staging preserved after failed retry, got %v", err)
+	}
+}
+
+func TestDegradeReasonPassthroughOnCommitAndRetry(t *testing.T) {
+	fake := &flakySink{
+		kind:          protocol.DestinationApplePhotos,
+		degraded:      true,
+		degradeReason: "  [assemble_live_photo] MakerApple[17] readback mismatch  ",
+	}
+	env := newTestEnv(t, 0, false, fake)
+	dev := env.pairDevice("dev-degrade", "Phone X")
+
+	var evMu sync.Mutex
+	var importedEvents []Event
+	unsub := env.engine.Subscribe(func(ev Event) {
+		if ev.Type == EventRecordImported {
+			evMu.Lock()
+			importedEvents = append(importedEvents, ev)
+			evMu.Unlock()
+		}
+	})
+	defer unsub()
+
+	assertCommitWireShape := func(body []byte, wantDegraded bool) {
+		t.Helper()
+		var raw map[string]any
+		if err := json.Unmarshal(body, &raw); err != nil {
+			t.Fatalf("unmarshal commit response: %v body=%s", err, string(body))
+		}
+		if len(raw) != 4 {
+			t.Fatalf("unexpected commit response fields (wire protocol must not change): %s", string(body))
+		}
+		for _, banned := range []string{"degrade_reason", "error_message"} {
+			if _, ok := raw[banned]; ok {
+				t.Fatalf("commit response leaked %q: %s", banned, string(body))
+			}
+		}
+		gotDegraded, ok := raw["degraded_static"].(bool)
+		if !ok || gotDegraded != wantDegraded {
+			t.Fatalf("degraded_static=%v want=%v body=%s", raw["degraded_static"], wantDegraded, string(body))
+		}
+	}
+
+	// 1. handleUploadCommit with degraded_static=true persists trimmed reason and emits it.
+	data1 := []byte("degraded-motion-photo-1")
+	hash1 := sha256Hex(data1)
+	resp, body := env.uploadBytes(dev.DeviceToken, "up-deg-1", protocol.UploadPartPrimary, 0, data1)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("upload 1 failed: %d %s", resp.StatusCode, string(body))
+	}
+	resp, body = env.doJSON(http.MethodPost, "/api/v1/uploads/up-deg-1/commit", dev.DeviceToken, protocol.CommitRequest{
+		MediaType:      protocol.MediaTypeMotionPhoto,
+		Filename:       "MVIMG_001.jpg",
+		OriginalSHA256: hash1,
+		PayloadSHA256:  hash1,
+		TakenAt:        "2026-06-15T20:00:00Z",
+		DeviceName:     "Phone X",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("commit 1 failed: %d %s", resp.StatusCode, string(body))
+	}
+	assertCommitWireShape(body, true)
+
+	wantReason1 := "[assemble_live_photo] MakerApple[17] readback mismatch"
+	recent, err := env.engine.RecentRecords(context.Background(), 10)
+	if err != nil || len(recent) != 1 {
+		t.Fatalf("recent records=%+v err=%v", recent, err)
+	}
+	if !recent[0].DegradedStatic || recent[0].ErrorMessage != wantReason1 {
+		t.Fatalf("commit 1 record got degraded=%v errMsg=%q, want (true, %q)", recent[0].DegradedStatic, recent[0].ErrorMessage, wantReason1)
+	}
+
+	// 2. handleUploadCommit with degraded_static=false clears any degradeReason.
+	fake.mu.Lock()
+	fake.degraded = false
+	fake.degradeReason = "stale reason must not persist"
+	fake.mu.Unlock()
+
+	data2 := []byte("normal-photo-2")
+	hash2 := sha256Hex(data2)
+	resp, body = env.uploadBytes(dev.DeviceToken, "up-deg-2", protocol.UploadPartPrimary, 0, data2)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("upload 2 failed: %d %s", resp.StatusCode, string(body))
+	}
+	resp, body = env.doJSON(http.MethodPost, "/api/v1/uploads/up-deg-2/commit", dev.DeviceToken, protocol.CommitRequest{
+		MediaType:      protocol.MediaTypePhoto,
+		Filename:       "IMG_002.jpg",
+		OriginalSHA256: hash2,
+		PayloadSHA256:  hash2,
+		TakenAt:        "2026-06-15T20:01:00Z",
+		DeviceName:     "Phone X",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("commit 2 failed: %d %s", resp.StatusCode, string(body))
+	}
+	assertCommitWireShape(body, false)
+
+	rec2, err := env.store.GetRecord(context.Background(), recent[0].ID)
+	if err != nil {
+		t.Fatalf("get rec1: %v", err)
+	}
+	recent, err = env.engine.RecentRecords(context.Background(), 10)
+	if err != nil || len(recent) != 2 {
+		t.Fatalf("recent after commit 2: len=%d err=%v", len(recent), err)
+	}
+	for _, r := range recent {
+		if r.ID != rec2.ID && (r.DegradedStatic || r.ErrorMessage != "") {
+			t.Fatalf("commit 2 record should clear error_message: %+v", r)
+		}
+	}
+
+	// 3. RetryFailed failing initially then succeeding degraded persists new degradeReason.
+	fake.mu.Lock()
+	fake.failErr = errors.New("initial failure")
+	fake.mu.Unlock()
+
+	data3 := []byte("retry-degraded-3")
+	hash3 := sha256Hex(data3)
+	resp, body = env.uploadBytes(dev.DeviceToken, "up-deg-3", protocol.UploadPartPrimary, 0, data3)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("upload 3 failed: %d %s", resp.StatusCode, string(body))
+	}
+	resp, body = env.doJSON(http.MethodPost, "/api/v1/uploads/up-deg-3/commit", dev.DeviceToken, protocol.CommitRequest{
+		MediaType:      protocol.MediaTypeMotionPhoto,
+		Filename:       "MVIMG_003.jpg",
+		OriginalSHA256: hash3,
+		PayloadSHA256:  hash3,
+		TakenAt:        "2026-06-15T20:02:00Z",
+		DeviceName:     "Phone X",
+	})
+	assertErrorCode(t, resp, body, http.StatusInternalServerError, protocol.ErrorCodeDestinationError)
+
+	failed, err := env.engine.FailedRecords(context.Background())
+	if err != nil || len(failed) != 1 {
+		t.Fatalf("expected 1 failed record, got len=%d err=%v", len(failed), err)
+	}
+
+	wantReason3 := "[perform_changes] PHPhotosErrorDomain code=3302"
+	fake.mu.Lock()
+	fake.failErr = nil
+	fake.degraded = true
+	fake.degradeReason = "  " + wantReason3 + "  "
+	fake.mu.Unlock()
+
+	retried3, err := env.engine.RetryFailed(context.Background(), failed[0].ID)
+	if err != nil {
+		t.Fatalf("retry 3 failed: %v", err)
+	}
+	if !retried3.DegradedStatic || retried3.ErrorMessage != wantReason3 {
+		t.Fatalf("retry 3 got degraded=%v errMsg=%q, want (true, %q)", retried3.DegradedStatic, retried3.ErrorMessage, wantReason3)
+	}
+	reloaded3, err := env.store.GetRecord(context.Background(), retried3.ID)
+	if err != nil || !reloaded3.DegradedStatic || reloaded3.ErrorMessage != wantReason3 {
+		t.Fatalf("reloaded retry 3 got %+v err=%v", reloaded3, err)
+	}
+
+	// 4. RetryFailed failing initially then succeeding normally clears old error_message.
+	fake.mu.Lock()
+	fake.failErr = errors.New("temporary error")
+	fake.mu.Unlock()
+
+	data4 := []byte("retry-clean-4")
+	hash4 := sha256Hex(data4)
+	resp, body = env.uploadBytes(dev.DeviceToken, "up-deg-4", protocol.UploadPartPrimary, 0, data4)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("upload 4 failed: %d %s", resp.StatusCode, string(body))
+	}
+	resp, body = env.doJSON(http.MethodPost, "/api/v1/uploads/up-deg-4/commit", dev.DeviceToken, protocol.CommitRequest{
+		MediaType:      protocol.MediaTypePhoto,
+		Filename:       "IMG_004.jpg",
+		OriginalSHA256: hash4,
+		PayloadSHA256:  hash4,
+		TakenAt:        "2026-06-15T20:03:00Z",
+		DeviceName:     "Phone X",
+	})
+	assertErrorCode(t, resp, body, http.StatusInternalServerError, protocol.ErrorCodeDestinationError)
+
+	failed, err = env.engine.FailedRecords(context.Background())
+	if err != nil || len(failed) != 1 {
+		t.Fatalf("expected 1 failed record for case 4, got len=%d err=%v", len(failed), err)
+	}
+
+	fake.mu.Lock()
+	fake.failErr = nil
+	fake.degraded = false
+	fake.degradeReason = "should be cleared"
+	fake.mu.Unlock()
+
+	retried4, err := env.engine.RetryFailed(context.Background(), failed[0].ID)
+	if err != nil {
+		t.Fatalf("retry 4 failed: %v", err)
+	}
+	if retried4.DegradedStatic || retried4.ErrorMessage != "" {
+		t.Fatalf("retry 4 should clear error_message: %+v", retried4)
+	}
+	reloaded4, err := env.store.GetRecord(context.Background(), retried4.ID)
+	if err != nil || reloaded4.DegradedStatic || reloaded4.ErrorMessage != "" {
+		t.Fatalf("reloaded retry 4 should clear error_message: %+v err=%v", reloaded4, err)
+	}
+
+	// Verify emitted EventRecordImported payloads match persisted state.
+	evMu.Lock()
+	defer evMu.Unlock()
+	if len(importedEvents) != 4 {
+		t.Fatalf("expected 4 EventRecordImported events, got %d", len(importedEvents))
+	}
+	if importedEvents[0].Record == nil || !importedEvents[0].Record.DegradedStatic || importedEvents[0].Record.ErrorMessage != wantReason1 {
+		t.Fatalf("event 0 mismatch: %+v", importedEvents[0].Record)
+	}
+	if importedEvents[1].Record == nil || importedEvents[1].Record.DegradedStatic || importedEvents[1].Record.ErrorMessage != "" {
+		t.Fatalf("event 1 mismatch: %+v", importedEvents[1].Record)
+	}
+	if importedEvents[2].Record == nil || !importedEvents[2].Record.DegradedStatic || importedEvents[2].Record.ErrorMessage != wantReason3 {
+		t.Fatalf("event 2 mismatch: %+v", importedEvents[2].Record)
+	}
+	if importedEvents[3].Record == nil || importedEvents[3].Record.DegradedStatic || importedEvents[3].Record.ErrorMessage != "" {
+		t.Fatalf("event 3 mismatch: %+v", importedEvents[3].Record)
 	}
 }
 

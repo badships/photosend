@@ -428,7 +428,7 @@ func (e *Engine) handleUploadCommit(w http.ResponseWriter, r *http.Request, dev 
 	}
 
 	// Step 5: Atomically record ledger + sync_records, clean staging, emit event.
-	rec, err := e.store.RecordImported(r.Context(), dev.DeviceID, uploadID, req, resultDest, res.DegradedStatic)
+	rec, err := e.store.RecordImported(r.Context(), dev.DeviceID, uploadID, req, resultDest, res.DegradedStatic, res.DegradeReason)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, protocol.ErrorCodeInternalError, "Failed to persist import ledger record")
 		return

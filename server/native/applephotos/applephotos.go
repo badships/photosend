@@ -63,6 +63,7 @@ type IngestRequest struct {
 // IngestResponse reports the outcome of a PhotoKit ingest operation.
 type IngestResponse struct {
 	DegradedStatic       bool
+	DegradeReason        string
 	AssetLocalIdentifier string
 }
 

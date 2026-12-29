@@ -42,6 +42,13 @@ struct ExtractedMotionPhoto: Equatable {
     let videoURL: URL
 }
 
+/// Result of parsing and extracting a Motion Photo container while retaining
+/// the parser's concrete reason when recognition fails.
+enum MotionPhotoExtractResult: Equatable {
+    case extracted(ExtractedMotionPhoto)
+    case unknown(reason: String)
+}
+
 /// Pure offline parser for single-file Android Motion Photos.
 ///
 /// Supports:
@@ -124,8 +131,24 @@ enum MotionPhotoParser {
         fileURL: URL,
         workingDirectory: URL
     ) throws -> ExtractedMotionPhoto? {
-        guard case .parsed(let layout) = parse(fileURL: fileURL) else {
+        switch try parseAndExtractWithReason(fileURL: fileURL, workingDirectory: workingDirectory) {
+        case .extracted(let extracted):
+            return extracted
+        case .unknown:
             return nil
+        }
+    }
+
+    static func parseAndExtractWithReason(
+        fileURL: URL,
+        workingDirectory: URL
+    ) throws -> MotionPhotoExtractResult {
+        let layout: MotionPhotoLayout
+        switch parse(fileURL: fileURL) {
+        case .parsed(let parsed):
+            layout = parsed
+        case .unknown(let reason):
+            return .unknown(reason: reason)
         }
 
         let fm = FileManager.default
@@ -144,7 +167,7 @@ enum MotionPhotoParser {
             throw error
         }
 
-        return ExtractedMotionPhoto(layout: layout, primaryURL: primaryURL, videoURL: videoURL)
+        return .extracted(ExtractedMotionPhoto(layout: layout, primaryURL: primaryURL, videoURL: videoURL))
     }
 
     private static func copySlice(from sourceURL: URL, range: Range<Int64>, to destURL: URL) throws {

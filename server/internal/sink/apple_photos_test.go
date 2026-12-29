@@ -147,9 +147,13 @@ func TestApplePhotosSinkStrippedStaticAndDegradedStatic(t *testing.T) {
 	primaryPath := writeSourceFile(t, srcDir, "motion.jpg", []byte("jpeg"))
 	takenAt := time.Date(2026, 2, 3, 12, 0, 0, 0, time.UTC)
 
-	// Unstripped motion photo reporting degraded static from native layer.
+	// Unstripped motion photo reporting degraded static from native layer
+	// must forward trimmed DegradeReason.
 	degradedFake := &fakeApplePhotosImporter{
-		resp: applephotos.IngestResponse{DegradedStatic: true},
+		resp: applephotos.IngestResponse{
+			DegradedStatic: true,
+			DegradeReason:  "  [assemble_live_photo] MakerApple[17] readback mismatch \n",
+		},
 	}
 	degradedSink, err := newApplePhotosSinkWithImporter(degradedFake)
 	if err != nil {
@@ -168,10 +172,17 @@ func TestApplePhotosSinkStrippedStaticAndDegradedStatic(t *testing.T) {
 	if !res.DegradedStatic {
 		t.Fatal("expected DegradedStatic=true when native layer falls back")
 	}
+	const wantReason = "[assemble_live_photo] MakerApple[17] readback mismatch"
+	if res.DegradeReason != wantReason {
+		t.Fatalf("DegradeReason = %q, want %q", res.DegradeReason, wantReason)
+	}
 
-	// Sender-stripped motion photo must always report DegradedStatic=false.
+	// Sender-stripped motion photo must always report DegradedStatic=false and empty DegradeReason.
 	strippedFake := &fakeApplePhotosImporter{
-		resp: applephotos.IngestResponse{DegradedStatic: true},
+		resp: applephotos.IngestResponse{
+			DegradedStatic: true,
+			DegradeReason:  "[motion_photo_parse] missing_xmp",
+		},
 	}
 	strippedSink, err := newApplePhotosSinkWithImporter(strippedFake)
 	if err != nil {
@@ -190,8 +201,36 @@ func TestApplePhotosSinkStrippedStaticAndDegradedStatic(t *testing.T) {
 	if res.DegradedStatic {
 		t.Fatal("expected DegradedStatic=false for sender-stripped static motion photo")
 	}
+	if res.DegradeReason != "" {
+		t.Fatalf("expected empty DegradeReason for sender-stripped static motion photo, got %q", res.DegradeReason)
+	}
 	if !strippedFake.calls[0].StrippedStatic {
 		t.Fatal("expected StrippedStatic=true forwarded to importer")
+	}
+
+	// Non-degraded response must clear any stray DegradeReason.
+	cleanFake := &fakeApplePhotosImporter{
+		resp: applephotos.IngestResponse{
+			DegradedStatic: false,
+			DegradeReason:  "stray reason",
+		},
+	}
+	cleanSink, err := newApplePhotosSinkWithImporter(cleanFake)
+	if err != nil {
+		t.Fatalf("newApplePhotosSinkWithImporter: %v", err)
+	}
+	res, err = cleanSink.Ingest(context.Background(), IngestInput{
+		MediaType:       protocol.MediaTypeMotionPhoto,
+		Filename:        "MVIMG_3.jpg",
+		PrimaryTempPath: primaryPath,
+		TakenAt:         takenAt,
+		StrippedStatic:  false,
+	})
+	if err != nil {
+		t.Fatalf("Ingest clean: %v", err)
+	}
+	if res.DegradedStatic || res.DegradeReason != "" {
+		t.Fatalf("expected clean non-degraded result with empty DegradeReason, got (%v, %q)", res.DegradedStatic, res.DegradeReason)
 	}
 }
 

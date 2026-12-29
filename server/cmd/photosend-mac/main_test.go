@@ -1571,3 +1571,105 @@ func TestApplePhotosAuthRecheckRaceBlocked(t *testing.T) {
 		}
 	})
 }
+
+func TestDegradedStaticRecordReasonDisplay(t *testing.T) {
+	now := time.Unix(1_000_000, 0).UTC()
+	cfg := persistedConfig{
+		Destination:     protocol.DestinationApplePhotos,
+		LocalFolderPath: "/tmp/photosend-dir",
+	}
+
+	t.Run("shows degraded reason subline and keeps failed and normal records unchanged", func(t *testing.T) {
+		reason := "[assemble_live_photo] MakerApple[17] readback mismatch"
+		fb := newFakeBackend()
+		fb.activeDest = protocol.DestinationApplePhotos
+		fb.todayCount = 2
+		fb.devices = []store.Device{
+			{DeviceID: "dev-1", DeviceName: "Phone X", LastSeenAt: now},
+		}
+		fb.records = []store.SyncRecord{
+			{
+				ID:             "rec-degraded",
+				Filename:       "MVIMG_101.jpg",
+				DeviceName:     "Phone X",
+				MediaType:      protocol.MediaTypeMotionPhoto,
+				Status:         store.RecordStatusImported,
+				Destination:    protocol.DestinationApplePhotos,
+				DegradedStatic: true,
+				ErrorMessage:   reason,
+				UpdatedAt:      now,
+			},
+			{
+				ID:           "rec-failed",
+				Filename:     "LIVE_102.heic",
+				DeviceName:   "Phone X",
+				MediaType:    protocol.MediaTypeLivePhotoPair,
+				Status:       store.RecordStatusFailed,
+				Destination:  protocol.DestinationApplePhotos,
+				ErrorMessage: "disk full",
+				UpdatedAt:    now,
+			},
+			{
+				ID:             "rec-normal",
+				Filename:       "IMG_103.jpg",
+				DeviceName:     "Phone X",
+				MediaType:      protocol.MediaTypePhoto,
+				Status:         store.RecordStatusImported,
+				Destination:    protocol.DestinationApplePhotos,
+				DegradedStatic: false,
+				ErrorMessage:   "should not render",
+				UpdatedAt:      now,
+			},
+		}
+
+		_, tt := newPanelTester(t, fb, cfg, "", now)
+
+		wantLine := "降级原因：" + reason
+		if !tt.HasText("降级静图") || !tt.HasText(wantLine) {
+			t.Fatalf("expected degraded reason line %q, texts=%q", wantLine, tt.Texts())
+		}
+		rect, ok := tt.Find(wantLine)
+		if !ok {
+			t.Fatalf("degraded reason element not found, texts=%q", tt.Texts())
+		}
+		if right := rect.X + rect.W; right > float32(flyoutWidth) {
+			t.Errorf("degraded reason overflows flyout right edge: rect=%+v right=%.1f > %d", rect, right, flyoutWidth)
+		}
+		if !tt.HasText("disk full") || tt.HasText("降级原因：disk full") {
+			t.Fatalf("failed record should keep raw error without degrade prefix, texts=%q", tt.Texts())
+		}
+		if tt.HasText("should not render") || tt.HasText("降级原因：should not render") {
+			t.Fatalf("normal imported record must not display error_message, texts=%q", tt.Texts())
+		}
+	})
+
+	t.Run("omits empty degraded reason subline", func(t *testing.T) {
+		fb := newFakeBackend()
+		fb.activeDest = protocol.DestinationApplePhotos
+		fb.todayCount = 1
+		fb.devices = []store.Device{
+			{DeviceID: "dev-1", DeviceName: "Phone X", LastSeenAt: now},
+		}
+		fb.records = []store.SyncRecord{
+			{
+				ID:             "rec-degraded-empty",
+				Filename:       "MVIMG_104.jpg",
+				DeviceName:     "Phone X",
+				MediaType:      protocol.MediaTypeMotionPhoto,
+				Status:         store.RecordStatusImported,
+				Destination:    protocol.DestinationApplePhotos,
+				DegradedStatic: true,
+				ErrorMessage:   "",
+				UpdatedAt:      now,
+			},
+		}
+
+		_, tt := newPanelTester(t, fb, cfg, "", now)
+		if !tt.HasText("降级静图") {
+			t.Fatalf("expected degraded badge, texts=%q", tt.Texts())
+		}
+		if tt.HasText("降级原因：") {
+			t.Fatalf("must not render empty degraded reason subline, texts=%q", tt.Texts())
+		}
+	})
+}

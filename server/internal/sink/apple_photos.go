@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/badships/photosend/server/internal/protocol"
 	"github.com/badships/photosend/server/native/applephotos"
@@ -159,9 +160,14 @@ func (s *ApplePhotosSink) Ingest(ctx context.Context, in IngestInput) (IngestRes
 	// Sender-stripped motion photos are intentional static imports, never
 	// unknown-variant degradations.
 	degraded := resp.DegradedStatic && !(in.MediaType == protocol.MediaTypeMotionPhoto && in.StrippedStatic)
+	degradeReason := ""
+	if degraded {
+		degradeReason = strings.TrimSpace(resp.DegradeReason)
+	}
 	return IngestResult{
 		Destination:    protocol.DestinationApplePhotos,
 		DegradedStatic: degraded,
+		DegradeReason:  degradeReason,
 	}, nil
 }
 
