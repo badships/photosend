@@ -1,0 +1,117 @@
+package com.photosend.android.model
+
+import com.photosend.android.protocol.GpsCoordinates
+import com.photosend.android.protocol.MediaType
+import kotlinx.serialization.Serializable
+import java.io.InputStream
+
+val DEFAULT_SELECTED_FOLDERS: Set<String> = setOf("DCIM/Camera")
+
+/**
+ * Persisted receiver pairing metadata (never contains device_token; tokens live in TokenStore).
+ */
+@Serializable
+data class Target(
+    val id: String,
+    val name: String,
+    val lanHost: String,
+    val tailscaleHost: String? = null,
+    val port: Int,
+    val deviceId: String,
+    val dayOneModeCompleted: Boolean = false,
+    val selectedFolders: Set<String> = DEFAULT_SELECTED_FOLDERS,
+    val stripMotionPhotoVideo: Boolean = false,
+    val skipRawDng: Boolean = true,
+    val backgroundSyncEnabled: Boolean = false,
+    val lastSyncAt: String? = null,
+    val lastSyncedCount: Int = 0,
+    val lastError: String? = null,
+)
+
+enum class DayOneChoice {
+    NEW_ONLY,
+    ALL_EXISTING,
+}
+
+data class MediaFolderInfo(
+    val relativePath: String,
+    val displayName: String,
+    val itemCount: Int = 0,
+)
+
+/**
+ * Streamable reference to a local media file.
+ * Works for both JVM test fixtures and Android ContentResolver URIs (with setRequireOriginal).
+ * Callers must close the stream returned by [openInputStream].
+ */
+data class MediaFileRef(
+    val filename: String,
+    val mimeType: String,
+    val sizeBytes: Long,
+    val relativeFolder: String,
+    val uriString: String,
+    val openInputStream: () -> InputStream,
+)
+
+/**
+ * Logical sync item discovered by [MediaScanner].
+ * For [MediaType.LIVE_PHOTO_PAIR], [companion] holds the paired short video.
+ */
+data class MediaCandidate(
+    val primary: MediaFileRef,
+    val companion: MediaFileRef? = null,
+    val mediaType: MediaType,
+    val takenAt: String,
+    val gps: GpsCoordinates? = null,
+    val relativeFolder: String,
+)
+
+enum class SyncPhase {
+    IDLE,
+    PROBING,
+    SCANNING,
+    BASELINING,
+    CHECKING,
+    UPLOADING,
+    COMPLETED,
+    FAILED,
+}
+
+data class SyncProgress(
+    val targetId: String,
+    val phase: SyncPhase = SyncPhase.IDLE,
+    val currentIndex: Int = 0,
+    val totalCount: Int = 0,
+    val currentFilename: String? = null,
+    val bytesSent: Long = 0L,
+    val bytesTotal: Long = 0L,
+    val message: String? = null,
+) {
+    val fraction: Float
+        get() = when {
+            phase == SyncPhase.COMPLETED -> 1f
+            totalCount <= 0 -> 0f
+            else -> (currentIndex.toFloat() / totalCount.toFloat()).coerceIn(0f, 1f)
+        }
+}
+
+data class SyncSummary(
+    val targetId: String,
+    val scannedCount: Int = 0,
+    val uploadedCount: Int = 0,
+    val duplicateCount: Int = 0,
+    val baselineRecordedCount: Int = 0,
+    val baselineAlreadyExistedCount: Int = 0,
+    val failedCount: Int = 0,
+    val endpointUsed: String? = null,
+    val completedAt: String? = null,
+)
+
+sealed interface SyncResult {
+    data class Success(val summary: SyncSummary) : SyncResult
+    data class Failure(
+        val message: String,
+        val cause: Throwable? = null,
+        val partialSummary: SyncSummary? = null,
+    ) : SyncResult
+}

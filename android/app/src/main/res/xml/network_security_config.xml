@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Plaintext HTTP is permitted here only so LAN and Tailscale targets work.
+         All public IPs and non-*.ts.net domains are blocked in PrivateNetworkGuard.
+         Do not add custom CAs or user certificates. -->
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

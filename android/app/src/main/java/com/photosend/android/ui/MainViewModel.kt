@@ -1,0 +1,317 @@
+package com.photosend.android.ui
+
+import android.os.Build
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import com.photosend.android.model.AppContainer
+import com.photosend.android.model.DEFAULT_SELECTED_FOLDERS
+import com.photosend.android.model.DayOneChoice
+import com.photosend.android.model.MediaFolderInfo
+import com.photosend.android.model.SyncProgress
+import com.photosend.android.model.SyncResult
+import com.photosend.android.model.Target
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/**
+ * Abstraction for kicking off foreground-priority sync runs from the UI layer.
+ */
+interface SyncStarter {
+    fun startSyncTarget(targetId: String)
+    fun startSyncAll()
+}
+
+data class PairingUiState(
+    val isSubmitting: Boolean = false,
+    val errorMessage: String? = null,
+    val pairedTargetId: String? = null,
+)
+
+data class DayOneUiState(
+    val isSubmitting: Boolean = false,
+    val errorMessage: String? = null,
+)
+
+data class TargetSettingsUiState(
+    val targetId: String? = null,
+    val availableFolders: List<MediaFolderInfo> = emptyList(),
+    val isLoadingFolders: Boolean = false,
+    val folderError: String? = null,
+)
+
+class MainViewModel(
+    private val appContainer: AppContainer,
+    private val syncStarter: SyncStarter,
+    private val deviceNameProvider: () -> String = {
+        listOfNotNull(
+            Build.MANUFACTURER?.takeIf { it.isNotBlank() },
+            Build.MODEL?.takeIf { it.isNotBlank() },
+        ).joinToString(" ").ifBlank { "Android" }
+    },
+) : ViewModel() {
+
+    val targets: StateFlow<List<Target>> = appContainer.targetRepository.targets
+
+    val progressByTarget: StateFlow<Map<String, SyncProgress>> = appContainer.syncCoordinator.progress
+
+    val pendingDayOneTarget: StateFlow<Target?> = targets
+        .map { list -> list.firstOrNull { !it.dayOneModeCompleted } }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000),
+            initialValue = targets.value.firstOrNull { !it.dayOneModeCompleted },
+        )
+
+    private val _pairingState = MutableStateFlow(PairingUiState())
+    val pairingState: StateFlow<PairingUiState> = _pairingState.asStateFlow()
+
+    private val _dayOneState = MutableStateFlow(DayOneUiState())
+    val dayOneState: StateFlow<DayOneUiState> = _dayOneState.asStateFlow()
+
+    private val _settingsState = MutableStateFlow(TargetSettingsUiState())
+    val settingsState: StateFlow<TargetSettingsUiState> = _settingsState.asStateFlow()
+
+    private var hasAutoSyncedOnOpen: Boolean = false
+
+    fun onAppOpenedWithPermissions() {
+        if (hasAutoSyncedOnOpen) return
+        val hasEligible = targets.value.any { it.dayOneModeCompleted }
+        if (!hasEligible) return
+        hasAutoSyncedOnOpen = true
+        syncStarter.startSyncAll()
+    }
+
+    fun syncTarget(targetId: String) {
+        syncStarter.startSyncTarget(targetId)
+    }
+
+    fun syncAllEligible() {
+        if (targets.value.none { it.dayOneModeCompleted }) return
+        syncStarter.startSyncAll()
+    }
+
+    fun pairWithJson(rawPayloadJson: String) {
+        if (_pairingState.value.isSubmitting) return
+        val trimmed = rawPayloadJson.trim()
+        if (trimmed.isEmpty()) {
+            _pairingState.value = PairingUiState(errorMessage = "请输入或扫描配对 JSON")
+            return
+        }
+
+        _pairingState.value = PairingUiState(isSubmitting = true)
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                appContainer.syncCoordinator.pair(trimmed, deviceNameProvider())
+            }
+            result.fold(
+                onSuccess = { target ->
+                    _pairingState.value = PairingUiState(pairedTargetId = target.id)
+                },
+                onFailure = { error ->
+                    _pairingState.value = PairingUiState(
+                        errorMessage = sanitizeErrorMessage(error.message, "配对失败，请检查配对信息与私网连接"),
+                    )
+                },
+            )
+        }
+    }
+
+    fun clearPairingError() {
+        _pairingState.update { it.copy(errorMessage = null) }
+    }
+
+    fun consumePairedTargetId() {
+        _pairingState.update { it.copy(pairedTargetId = null) }
+    }
+
+    fun applyDayOneChoice(targetId: String, choice: DayOneChoice) {
+        if (_dayOneState.value.isSubmitting) return
+        _dayOneState.value = DayOneUiState(isSubmitting = true)
+        viewModelScope.launch {
+            if (choice == DayOneChoice.ALL_EXISTING) {
+                withContext(Dispatchers.IO) {
+                    appContainer.targetRepository.updateTarget(targetId) {
+                        it.copy(dayOneModeCompleted = true, lastError = null)
+                    }
+                }
+                _dayOneState.value = DayOneUiState()
+                syncStarter.startSyncTarget(targetId)
+                return@launch
+            }
+
+            val result = withContext(Dispatchers.IO) {
+                appContainer.syncCoordinator.applyDayOneChoice(targetId, choice)
+            }
+            when (result) {
+                is SyncResult.Success -> {
+                    _dayOneState.value = DayOneUiState()
+                }
+
+                is SyncResult.Failure -> {
+                    _dayOneState.value = DayOneUiState(
+                        errorMessage = sanitizeErrorMessage(result.message, "首日初始化失败，请重试"),
+                    )
+                }
+            }
+        }
+    }
+
+    fun loadFoldersForTarget(targetId: String) {
+        val currentTarget = targets.value.firstOrNull { it.id == targetId }
+        _settingsState.value = TargetSettingsUiState(
+            targetId = targetId,
+            availableFolders = mergeFolders(emptyList(), currentTarget?.selectedFolders ?: DEFAULT_SELECTED_FOLDERS),
+            isLoadingFolders = true,
+        )
+
+        viewModelScope.launch {
+            try {
+                val scanned = withContext(Dispatchers.IO) {
+                    appContainer.mediaScanner.listFolders()
+                }
+                val latestSelected = targets.value.firstOrNull { it.id == targetId }?.selectedFolders
+                    ?: DEFAULT_SELECTED_FOLDERS
+                _settingsState.value = TargetSettingsUiState(
+                    targetId = targetId,
+                    availableFolders = mergeFolders(scanned, latestSelected),
+                    isLoadingFolders = false,
+                )
+            } catch (e: Exception) {
+                val latestSelected = targets.value.firstOrNull { it.id == targetId }?.selectedFolders
+                    ?: DEFAULT_SELECTED_FOLDERS
+                _settingsState.value = TargetSettingsUiState(
+                    targetId = targetId,
+                    availableFolders = mergeFolders(emptyList(), latestSelected),
+                    isLoadingFolders = false,
+                    folderError = sanitizeErrorMessage(e.message, "无法读取相册目录列表"),
+                )
+            }
+        }
+    }
+
+    fun toggleFolder(targetId: String, relativePath: String, selected: Boolean) {
+        val normalized = normalizeFolderPath(relativePath)
+        if (normalized.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            appContainer.targetRepository.updateTarget(targetId) { target ->
+                val updated = target.selectedFolders.toMutableSet()
+                if (selected) {
+                    updated.add(normalized)
+                } else {
+                    updated.remove(normalized)
+                }
+                target.copy(selectedFolders = updated)
+            }
+        }
+    }
+
+    fun setStripMotionPhotoVideo(targetId: String, enabled: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            appContainer.targetRepository.updateTarget(targetId) { target ->
+                target.copy(stripMotionPhotoVideo = enabled)
+            }
+        }
+    }
+
+    fun setSkipRawDng(targetId: String, enabled: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            appContainer.targetRepository.updateTarget(targetId) { target ->
+                target.copy(skipRawDng = enabled)
+            }
+        }
+    }
+
+    fun setBackgroundSyncEnabled(targetId: String, enabled: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val updatedTarget = appContainer.targetRepository.updateTarget(targetId) { target ->
+                target.copy(backgroundSyncEnabled = enabled)
+            }
+            val latestTargets = appContainer.targetRepository.targets.value.let { list ->
+                if (updatedTarget == null) {
+                    list
+                } else {
+                    list.map { if (it.id == updatedTarget.id) updatedTarget else it }
+                }
+            }
+            appContainer.backgroundSyncScheduler.syncSchedule(latestTargets)
+        }
+    }
+
+    fun deleteTarget(targetId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            appContainer.syncCoordinator.deleteTarget(targetId)
+            val remaining = appContainer.targetRepository.targets.value.filterNot { it.id == targetId }
+            appContainer.backgroundSyncScheduler.syncSchedule(remaining)
+        }
+    }
+
+    private fun mergeFolders(
+        scanned: List<MediaFolderInfo>,
+        selectedFolders: Set<String>,
+    ): List<MediaFolderInfo> {
+        val byPath = linkedMapOf<String, MediaFolderInfo>()
+        for (item in scanned) {
+            val normalized = normalizeFolderPath(item.relativePath)
+            if (normalized.isEmpty()) continue
+            byPath[normalized] = item.copy(relativePath = normalized)
+        }
+        val guaranteed = DEFAULT_SELECTED_FOLDERS + selectedFolders
+        for (rawPath in guaranteed) {
+            val normalized = normalizeFolderPath(rawPath)
+            if (normalized.isEmpty() || byPath.containsKey(normalized)) continue
+            byPath[normalized] = MediaFolderInfo(
+                relativePath = normalized,
+                displayName = normalized.substringAfterLast('/'),
+                itemCount = 0,
+            )
+        }
+        return byPath.values.sortedWith(
+            compareBy<MediaFolderInfo>(
+                { it.relativePath !in DEFAULT_SELECTED_FOLDERS },
+                { it.relativePath.lowercase() },
+            ),
+        )
+    }
+
+    private fun normalizeFolderPath(path: String): String {
+        return path.trim().replace('\\', '/').trim('/')
+    }
+
+    class Factory(
+        private val appContainer: AppContainer,
+        private val syncStarter: SyncStarter,
+    ) : ViewModelProvider.Factory {
+        @Suppress("UNCHECKED_CAST")
+        override fun <T : ViewModel> create(modelClass: Class<T>): T {
+            if (modelClass.isAssignableFrom(MainViewModel::class.java)) {
+                return MainViewModel(appContainer, syncStarter) as T
+            }
+            throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")
+        }
+    }
+
+    companion object {
+        private val BEARER_TOKEN_REGEX = Regex("""(?i)Bearer\s+[A-Za-z0-9._~+/=-]+""")
+        private val JSON_TOKEN_REGEX = Regex("""(?i)"(pairing_token|device_token)"\s*:\s*"[^"]*"""")
+
+        fun sanitizeErrorMessage(raw: String?, fallback: String): String {
+            if (raw.isNullOrBlank()) return fallback
+            val redacted = raw
+                .replace(BEARER_TOKEN_REGEX, "Bearer [REDACTED]")
+                .replace(JSON_TOKEN_REGEX) { match ->
+                    "\"${match.groupValues[1]}\":\"[REDACTED]\""
+                }
+                .trim()
+            return if (redacted.isEmpty()) fallback else redacted
+        }
+    }
+}

@@ -1,0 +1,276 @@
+package com.photosend.android.ui
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import com.photosend.android.model.DEFAULT_SELECTED_FOLDERS
+import com.photosend.android.model.MediaFolderInfo
+import com.photosend.android.model.Target
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun TargetSettingsScreen(
+    target: Target,
+    settingsState: TargetSettingsUiState,
+    onLoadFolders: (String) -> Unit,
+    onToggleFolder: (String, Boolean) -> Unit,
+    onStripMotionPhotoChange: (Boolean) -> Unit,
+    onSkipRawDngChange: (Boolean) -> Unit,
+    onBackgroundSyncChange: (Boolean) -> Unit,
+    onBack: () -> Unit,
+) {
+    LaunchedEffect(target.id) {
+        onLoadFolders(target.id)
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("${target.name} 设置") },
+                navigationIcon = {
+                    IconButton(
+                        onClick = onBack,
+                        modifier = Modifier.semantics { contentDescription = "返回" },
+                    ) {
+                        Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "返回")
+                    }
+                },
+            )
+        },
+    ) { innerPadding ->
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            item(key = "media_options") {
+                SectionCard(title = "媒体选项") {
+                    SettingSwitchRow(
+                        title = "动态照片仅传静图",
+                        description = "关闭时原样上传 Motion Photo 供接收端合成实况照片；开启后上传前安全剥离内嵌视频，仍以原图指纹防复活去重。",
+                        checked = target.stripMotionPhotoVideo,
+                        onCheckedChange = onStripMotionPhotoChange,
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+                    SettingSwitchRow(
+                        title = "跳过 .dng RAW 文件",
+                        description = "默认开启，自动跳过体积较大的 DNG 原始格式文件。",
+                        checked = target.skipRawDng,
+                        onCheckedChange = onSkipRawDngChange,
+                    )
+                }
+            }
+
+            item(key = "background_sync") {
+                SectionCard(title = "后台同步") {
+                    SettingSwitchRow(
+                        title = "尝试后台同步",
+                        description = "默认关闭。仅在 Wi-Fi 且充电时尽力同步，不做强保活。",
+                        checked = target.backgroundSyncEnabled,
+                        onCheckedChange = onBackgroundSyncChange,
+                    )
+                }
+            }
+
+            item(key = "folders_header") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "同步目录（默认仅 DCIM/Camera）",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    if (settingsState.isLoadingFolders) {
+                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                    } else {
+                        TextButton(onClick = { onLoadFolders(target.id) }) {
+                            Text("刷新")
+                        }
+                    }
+                }
+                if (settingsState.folderError != null) {
+                    Text(
+                        text = settingsState.folderError,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            }
+
+            items(
+                items = settingsState.availableFolders,
+                key = { it.relativePath },
+            ) { folder ->
+                FolderSelectionRow(
+                    folder = folder,
+                    checked = folder.relativePath in target.selectedFolders,
+                    isDefault = folder.relativePath in DEFAULT_SELECTED_FOLDERS,
+                    onCheckedChange = { checked ->
+                        onToggleFolder(folder.relativePath, checked)
+                    },
+                )
+            }
+
+            item(key = "safety_note") {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "说明：仅通过私网或 Tailscale 明文 HTTP 与接收端通信，绝不删除手机上的任何原图或视频。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SectionCard(
+    title: String,
+    content: @Composable () -> Unit,
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surface,
+        ),
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            content()
+        }
+    }
+}
+
+@Composable
+private fun SettingSwitchRow(
+    title: String,
+    description: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onCheckedChange(!checked) }
+            .padding(vertical = 4.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = FontWeight.Medium,
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = description,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Spacer(modifier = Modifier.width(12.dp))
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            modifier = Modifier.semantics { contentDescription = title },
+        )
+    }
+}
+
+@Composable
+private fun FolderSelectionRow(
+    folder: MediaFolderInfo,
+    checked: Boolean,
+    isDefault: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onCheckedChange(!checked) },
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surface,
+        ),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Checkbox(
+                checked = checked,
+                onCheckedChange = onCheckedChange,
+                modifier = Modifier.semantics {
+                    contentDescription = "目录 ${folder.relativePath}"
+                },
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = if (isDefault) "${folder.displayName}（默认）" else folder.displayName,
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = FontWeight.Medium,
+                )
+                Text(
+                    text = folder.relativePath,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (folder.itemCount > 0) {
+                Text(
+                    text = "${folder.itemCount} 项",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
