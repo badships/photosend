@@ -1,0 +1,149 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  server-linux:
+    name: Server (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Detect Go module
+        id: check
+        run: |
+          if [ -f server/go.mod ]; then
+            echo "has_go_mod=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_go_mod=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -f server/go.sum ]; then
+            echo "has_go_sum=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_go_sum=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Go
+        if: steps.check.outputs.has_go_mod == 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: server/go.mod
+          cache: ${{ steps.check.outputs.has_go_sum == 'true' }}
+          cache-dependency-path: server/go.sum
+
+      - name: Run Go unit tests (CGO_ENABLED=0)
+        if: steps.check.outputs.has_go_mod == 'true'
+        working-directory: server
+        env:
+          CGO_ENABLED: '0'
+        run: go test -v ./...
+
+      - name: Build Go packages (CGO_ENABLED=0)
+        if: steps.check.outputs.has_go_mod == 'true'
+        working-directory: server
+        env:
+          CGO_ENABLED: '0'
+        run: go build ./...
+
+      - name: Run Go race tests
+        if: steps.check.outputs.has_go_mod == 'true'
+        working-directory: server
+        run: go test -race -v ./...
+
+  server-macos:
+    name: Server (macOS)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Detect Go and Swift modules
+        id: check
+        run: |
+          if [ -f server/go.mod ]; then
+            echo "has_go_mod=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_go_mod=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -f server/go.sum ]; then
+            echo "has_go_sum=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_go_sum=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -f server/native/applephotos/swift/Package.swift ]; then
+            echo "has_swift_pkg=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_swift_pkg=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Go
+        if: steps.check.outputs.has_go_mod == 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: server/go.mod
+          cache: ${{ steps.check.outputs.has_go_sum == 'true' }}
+          cache-dependency-path: server/go.sum
+
+      - name: Run Go unit tests (CGO_ENABLED=0)
+        if: steps.check.outputs.has_go_mod == 'true'
+        working-directory: server
+        env:
+          CGO_ENABLED: '0'
+        run: go test -v ./...
+
+      - name: Build Go packages (CGO_ENABLED=0)
+        if: steps.check.outputs.has_go_mod == 'true'
+        working-directory: server
+        env:
+          CGO_ENABLED: '0'
+        run: go build ./...
+
+      - name: Run MyGo vet
+        if: steps.check.outputs.has_go_mod == 'true'
+        working-directory: server
+        run: go tool mygo vet
+
+      - name: Run Swift native tests
+        if: steps.check.outputs.has_swift_pkg == 'true'
+        working-directory: server/native/applephotos/swift
+        run: swift test
+
+  android:
+    name: Android
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Detect Android project
+        id: check
+        run: |
+          if [ -f android/gradlew ]; then
+            echo "has_gradlew=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_gradlew=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Temurin JDK 17
+        if: steps.check.outputs.has_gradlew == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Run Android unit tests and assemble debug APK
+        if: steps.check.outputs.has_gradlew == 'true'
+        working-directory: android
+        run: ./gradlew testDebugUnitTest assembleDebug
