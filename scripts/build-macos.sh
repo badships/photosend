@@ -49,30 +49,62 @@ if [[ ! -f "${INFO_PLIST}" ]]; then
   exit 1
 fi
 
-check_plist_key() {
+check_plist_equals() {
   local key="$1"
-  if ! /usr/libexec/PlistBuddy -c "Print :${key}" "${INFO_PLIST}" >/dev/null 2>&1; then
+  local expected="$2"
+  local val
+  if ! val="$(/usr/libexec/PlistBuddy -c "Print :${key}" "${INFO_PLIST}" 2>/dev/null)"; then
     echo "ERROR: Info.plist missing required key: ${key}" >&2
+    exit 1
+  fi
+  if [[ "${val}" != "${expected}" ]]; then
+    echo "ERROR: Info.plist ${key} must be ${expected}, got: ${val}" >&2
     exit 1
   fi
 }
 
-check_plist_key "LSUIElement"
-LSUI_VAL="$(/usr/libexec/PlistBuddy -c "Print :LSUIElement" "${INFO_PLIST}")"
-if [[ "${LSUI_VAL}" != "true" ]]; then
-  echo "ERROR: Info.plist LSUIElement must be true, got: ${LSUI_VAL}" >&2
-  exit 1
-fi
+check_plist_nonempty() {
+  local key="$1"
+  local val
+  if ! val="$(/usr/libexec/PlistBuddy -c "Print :${key}" "${INFO_PLIST}" 2>/dev/null)"; then
+    echo "ERROR: Info.plist missing required key: ${key}" >&2
+    exit 1
+  fi
+  if [[ -z "${val//[[:space:]]/}" ]]; then
+    echo "ERROR: Info.plist key ${key} must be non-empty" >&2
+    exit 1
+  fi
+}
 
-check_plist_key "NSPhotoLibraryUsageDescription"
-check_plist_key "NSPhotoLibraryAddUsageDescription"
-check_plist_key "NSLocalNetworkUsageDescription"
+EXPECTED_BUNDLE_ID="io.photosend.receiver"
+check_plist_equals "CFBundleIdentifier" "${EXPECTED_BUNDLE_ID}"
+check_plist_equals "LSUIElement" "true"
+check_plist_nonempty "NSPhotoLibraryUsageDescription"
+check_plist_nonempty "NSPhotoLibraryAddUsageDescription"
+check_plist_nonempty "NSLocalNetworkUsageDescription"
 
 codesign --verify --deep --strict "${DEST_APP}"
+
+SIGN_INFO=""
+if ! SIGN_INFO="$(codesign -dv "${DEST_APP}" 2>&1)"; then
+  echo "ERROR: codesign -dv failed for ${DEST_APP}:" >&2
+  echo "${SIGN_INFO}" >&2
+  exit 1
+fi
+if ! grep -Fxq "Signature=adhoc" <<<"${SIGN_INFO}"; then
+  echo "ERROR: Expected ad-hoc signature (Signature=adhoc) for ${DEST_APP}, got:" >&2
+  echo "${SIGN_INFO}" >&2
+  exit 1
+fi
+if grep -q "^Authority=" <<<"${SIGN_INFO}"; then
+  echo "ERROR: Unexpected Authority entry found in ${DEST_APP}; expected ad-hoc signature only:" >&2
+  echo "${SIGN_INFO}" >&2
+  exit 1
+fi
 
 echo "==> Build and verification succeeded:"
 echo "    App:    ${DEST_APP}"
 echo "    Binary: ${MAIN_BIN}"
 echo "    Dylib:  ${SWIFT_DYLIB}"
-echo "    Plist:  ${INFO_PLIST} (LSUIElement=true + Photo/LocalNetwork usage keys verified)"
-echo "    Sign:   codesign --verify --deep --strict OK"
+echo "    Plist:  ${INFO_PLIST} (CFBundleIdentifier=${EXPECTED_BUNDLE_ID}, LSUIElement=true, usage descriptions non-empty)"
+echo "    Sign:   codesign --verify --deep --strict OK; Signature=adhoc verified (no Authority)"
