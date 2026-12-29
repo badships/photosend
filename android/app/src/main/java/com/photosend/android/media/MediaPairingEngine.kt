@@ -1,8 +1,11 @@
 package com.photosend.android.media
 
 import com.photosend.android.model.DEFAULT_SELECTED_FOLDERS
+import com.photosend.android.model.InMemoryMediaProbeCache
 import com.photosend.android.model.MediaCandidate
 import com.photosend.android.model.MediaFileRef
+import com.photosend.android.model.MediaProbeCache
+import com.photosend.android.model.MediaProbeCacheEntry
 import com.photosend.android.model.MotionPhotoProcessor
 import com.photosend.android.protocol.GpsCoordinates
 import com.photosend.android.protocol.MediaType
@@ -16,6 +19,7 @@ data class RawMediaRecord(
     val durationMs: Long = 0L,
     val takenAt: String,
     val gps: GpsCoordinates? = null,
+    val isMotionPhoto: Boolean? = null,
 ) {
     val filename: String get() = file.filename
     val relativeFolder: String get() = file.relativeFolder
@@ -29,6 +33,7 @@ data class RawMediaRecord(
  */
 class MediaPairingEngine(
     private val motionPhotoProcessor: MotionPhotoProcessor? = MotionPhotoParser(),
+    private val probeCache: MediaProbeCache = InMemoryMediaProbeCache(),
 ) {
     fun filterAndPair(
         records: List<RawMediaRecord>,
@@ -101,7 +106,7 @@ class MediaPairingEngine(
                 if (item in consumed) continue
                 val mediaType = when {
                     item.raw.isVideo -> MediaType.VIDEO
-                    detectMotionPhotos && isJpegCandidate(item) && isMotionPhoto(item.raw.file) ->
+                    detectMotionPhotos && isJpegCandidate(item) && isMotionPhoto(item.raw) ->
                         MediaType.MOTION_PHOTO
                     else -> MediaType.PHOTO
                 }
@@ -126,10 +131,34 @@ class MediaPairingEngine(
             item.raw.mimeType.equals("image/jpeg", ignoreCase = true)
     }
 
-    private fun isMotionPhoto(file: MediaFileRef): Boolean {
+    private fun isMotionPhoto(record: RawMediaRecord): Boolean {
+        record.isMotionPhoto?.let { return it }
+        val file = record.file
+        val cached = probeCache.get(
+            uriString = file.uriString,
+            sizeBytes = file.sizeBytes,
+            dateModifiedSeconds = file.dateModifiedSeconds,
+        )
+        cached?.isMotionPhoto?.let { return it }
+
         val processor = motionPhotoProcessor ?: return false
         return try {
-            processor.inspectAndMaybeStrip(file, stripVideo = false).isMotionPhoto
+            val result = processor.inspectAndMaybeStrip(file, stripVideo = false)
+            probeCache.update(
+                uriString = file.uriString,
+                sizeBytes = file.sizeBytes,
+                dateModifiedSeconds = file.dateModifiedSeconds,
+            ) { existing ->
+                val base = existing ?: MediaProbeCacheEntry(
+                    sizeBytes = file.sizeBytes,
+                    dateModifiedSeconds = file.dateModifiedSeconds,
+                )
+                base.copy(
+                    sha256 = result.originalSha256?.takeIf { it.isNotEmpty() } ?: base.sha256,
+                    isMotionPhoto = result.isMotionPhoto,
+                )
+            }
+            result.isMotionPhoto
         } catch (_: Exception) {
             false
         }
@@ -176,6 +205,11 @@ class MediaPairingEngine(
                 .replace('\\', '/')
                 .replace(MULTI_SLASH_REGEX, "/")
                 .trim('/')
+        }
+
+        internal fun isJpegFile(filename: String, mimeType: String): Boolean {
+            return extensionOf(filename) in JPEG_EXTENSIONS ||
+                mimeType.equals("image/jpeg", ignoreCase = true)
         }
 
         internal fun extensionOf(filename: String): String {

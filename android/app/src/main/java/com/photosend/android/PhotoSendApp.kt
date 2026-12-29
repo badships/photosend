@@ -5,11 +5,13 @@ import android.content.Context
 import android.os.Build
 import com.photosend.android.data.DataStoreTargetRepository
 import com.photosend.android.data.DataStoreUploadCheckpointStore
+import com.photosend.android.data.FileMediaProbeCache
 import com.photosend.android.data.KeystoreTokenStore
 import com.photosend.android.media.ExifMetadataReader
 import com.photosend.android.media.MediaPairingEngine
 import com.photosend.android.media.MediaStoreScanner
 import com.photosend.android.media.MotionPhotoParser
+import com.photosend.android.media.VideoMetadataReader
 import com.photosend.android.model.AppContainer
 import com.photosend.android.model.AppContainerProvider
 import com.photosend.android.model.BackgroundSyncScheduler
@@ -20,6 +22,7 @@ import com.photosend.android.network.DefaultEndpointResolver
 import com.photosend.android.network.HttpReceiverTransport
 import com.photosend.android.service.WorkManagerBackgroundSyncScheduler
 import com.photosend.android.sync.SyncEngine
+import java.io.File
 
 /**
  * Application entry point wiring the production [DefaultAppContainer].
@@ -39,7 +42,14 @@ class DefaultAppContainer(
     private val endpointResolver = DefaultEndpointResolver(transport)
     private val motionPhotoParser = MotionPhotoParser()
     private val exifMetadataReader = ExifMetadataReader()
-    private val mediaPairingEngine = MediaPairingEngine(motionPhotoParser)
+    private val videoMetadataReader = VideoMetadataReader()
+    private val mediaProbeCache = FileMediaProbeCache(
+        File(appContext.noBackupFilesDir, FileMediaProbeCache.DEFAULT_FILE_NAME),
+    )
+    private val mediaPairingEngine = MediaPairingEngine(
+        motionPhotoProcessor = motionPhotoParser,
+        probeCache = mediaProbeCache,
+    )
 
     override val targetRepository: TargetRepository = DataStoreTargetRepository(appContext)
 
@@ -47,6 +57,8 @@ class DefaultAppContainer(
         context = appContext,
         motionPhotoProcessor = motionPhotoParser,
         exifMetadataReader = exifMetadataReader,
+        videoMetadataReader = videoMetadataReader,
+        probeCache = mediaProbeCache,
         pairingEngine = mediaPairingEngine,
     )
 
@@ -59,6 +71,7 @@ class DefaultAppContainer(
         transport = transport,
         endpointResolver = endpointResolver,
         deviceNameProvider = { defaultDeviceName() },
+        probeCache = mediaProbeCache,
     )
 
     override val backgroundSyncScheduler: BackgroundSyncScheduler =

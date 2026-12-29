@@ -3,7 +3,11 @@ package com.photosend.android.sync
 import com.photosend.android.model.DEFAULT_SELECTED_FOLDERS
 import com.photosend.android.model.DayOneChoice
 import com.photosend.android.model.EndpointResolver
+import com.photosend.android.model.InMemoryMediaProbeCache
 import com.photosend.android.model.MediaCandidate
+import com.photosend.android.model.MediaFileRef
+import com.photosend.android.model.MediaProbeCache
+import com.photosend.android.model.MediaProbeCacheEntry
 import com.photosend.android.model.MediaScanner
 import com.photosend.android.model.MotionPhotoProcessor
 import com.photosend.android.model.SyncCoordinator
@@ -63,6 +67,7 @@ class SyncEngine(
     private val chunkSizeBytes: Int = DEFAULT_CHUNK_SIZE_BYTES,
     private val clock: () -> Instant = { Instant.now() },
     private val uuidProvider: () -> String = { UUID.randomUUID().toString() },
+    private val probeCache: MediaProbeCache = InMemoryMediaProbeCache(),
 ) : SyncCoordinator {
 
     init {
@@ -217,13 +222,13 @@ class SyncEngine(
 
                 val baselineItems = ArrayList<BaselineItem>(candidates.size)
                 candidates.forEachIndexed { index, candidate ->
-                    val primaryHash = candidate.primary.openInputStream().use { HashUtils.sha256Hex(it) }
+                    val primaryHash = getOrComputeSha256(candidate.primary)
                     val companionHash = if (candidate.mediaType == MediaType.LIVE_PHOTO_PAIR) {
                         val companion = candidate.companion
                             ?: throw IllegalArgumentException(
                                 "live_photo_pair candidate '${candidate.primary.filename}' is missing companion video",
                             )
-                        companion.openInputStream().use { HashUtils.sha256Hex(it) }
+                        getOrComputeSha256(companion)
                     } else {
                         null
                     }
@@ -334,14 +339,25 @@ class SyncEngine(
             )
 
             val hashedCandidates = ArrayList<HashedCandidate>(candidates.size)
+            val hashesToCheck = LinkedHashSet<String>(candidates.size)
             for (candidate in candidates) {
-                val originalHash = candidate.primary.openInputStream().use { HashUtils.sha256Hex(it) }
-                hashedCandidates.add(HashedCandidate(candidate, originalHash))
+                val originalHash = getOrComputeSha256(candidate.primary)
+                hashesToCheck.add(originalHash)
+                val companionHash = if (
+                    target.stripMotionPhotoVideo &&
+                    candidate.mediaType == MediaType.LIVE_PHOTO_PAIR
+                ) {
+                    candidate.companion?.let { companion ->
+                        getOrComputeSha256(companion).also { hashesToCheck.add(it) }
+                    }
+                } else {
+                    null
+                }
+                hashedCandidates.add(HashedCandidate(candidate, originalHash, companionHash))
             }
 
-            val uniqueHashes = hashedCandidates.map { it.originalSha256 }.distinct()
             val missingHashes = LinkedHashSet<String>()
-            for (batch in uniqueHashes.chunked(ProtocolConstants.MAX_FINGERPRINT_BATCH_SIZE)) {
+            for (batch in hashesToCheck.toList().chunked(ProtocolConstants.MAX_FINGERPRINT_BATCH_SIZE)) {
                 val checkResp = transport.checkFingerprints(
                     baseUrl = baseUrl,
                     token = token,
@@ -352,16 +368,23 @@ class SyncEngine(
 
             val seenMissing = HashSet<String>()
             val toUpload = ArrayList<HashedCandidate>()
+            val confirmedPrimaryHashes = HashSet<String>()
             var duplicateCount = 0
             for (entry in hashedCandidates) {
-                if (entry.originalSha256 in missingHashes && seenMissing.add(entry.originalSha256)) {
-                    toUpload.add(entry)
+                if (entry.originalSha256 in missingHashes) {
+                    if (seenMissing.add(entry.originalSha256)) {
+                        toUpload.add(entry)
+                    } else {
+                        duplicateCount++
+                    }
                 } else {
+                    confirmedPrimaryHashes.add(entry.originalSha256)
                     duplicateCount++
                 }
             }
 
             var uploadedCount = 0
+            var completedUploadCount = 0
             var failedCount = 0
             var lastItemError: Exception? = null
             val effectiveDeviceName = deviceNameProvider().trim().ifEmpty { DEFAULT_DEVICE_NAME }
@@ -384,6 +407,8 @@ class SyncEngine(
                         itemIndex = index,
                         totalItems = toUpload.size,
                     )
+                    confirmedPrimaryHashes.add(entry.originalSha256)
+                    completedUploadCount++
                     when (status) {
                         CommitStatus.IMPORTED -> uploadedCount++
                         CommitStatus.DUPLICATE -> duplicateCount++
@@ -401,6 +426,51 @@ class SyncEngine(
                 } catch (e: Exception) {
                     failedCount++
                     lastItemError = e
+                }
+            }
+
+            if (target.stripMotionPhotoVideo) {
+                val pendingCompanionBaselines = ArrayList<BaselineItem>()
+                val seenPairs = HashSet<Pair<String, String>>()
+                for (entry in hashedCandidates) {
+                    val candidate = entry.candidate
+                    val compHash = entry.companionOriginalSha256 ?: continue
+                    if (candidate.mediaType != MediaType.LIVE_PHOTO_PAIR) continue
+                    if (entry.originalSha256 !in confirmedPrimaryHashes) continue
+                    if (compHash !in missingHashes) continue
+                    if (!seenPairs.add(entry.originalSha256 to compHash)) continue
+                    pendingCompanionBaselines.add(
+                        BaselineItem(
+                            originalSha256 = entry.originalSha256,
+                            companionOriginalSha256 = compHash,
+                            mediaType = MediaType.LIVE_PHOTO_PAIR,
+                            takenAt = candidate.takenAt,
+                            filename = candidate.primary.filename,
+                        ),
+                    )
+                }
+
+                for (batch in pendingCompanionBaselines.chunked(ProtocolConstants.MAX_FINGERPRINT_BATCH_SIZE)) {
+                    try {
+                        transport.registerBaseline(
+                            baseUrl = baseUrl,
+                            token = token,
+                            request = BaselineRequest(batch),
+                        )
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: DisallowedHostException) {
+                        throw e
+                    } catch (e: TransportException) {
+                        if (e.httpStatus == 401 || e.errorCode == ErrorCode.UNAUTHORIZED) {
+                            throw e
+                        }
+                        failedCount += batch.size
+                        lastItemError = e
+                    } catch (e: Exception) {
+                        failedCount += batch.size
+                        lastItemError = e
+                    }
                 }
             }
 
@@ -427,7 +497,7 @@ class SyncEngine(
                 setProgress(
                     targetId = targetId,
                     phase = SyncPhase.FAILED,
-                    currentIndex = uploadedCount + (toUpload.size - uploadedCount - failedCount),
+                    currentIndex = completedUploadCount,
                     totalCount = toUpload.size,
                     message = msg,
                 )
@@ -476,8 +546,42 @@ class SyncEngine(
         val isSingleImageLike = candidate.mediaType == MediaType.PHOTO ||
             candidate.mediaType == MediaType.MOTION_PHOTO
 
-        val motionResult = if (isSingleImageLike) {
-            motionPhotoProcessor.inspectAndMaybeStrip(candidate.primary, target.stripMotionPhotoVideo)
+        val cachedIsMotionPhoto = if (isSingleImageLike) {
+            probeCache.get(
+                uriString = candidate.primary.uriString,
+                sizeBytes = candidate.primary.sizeBytes,
+                dateModifiedSeconds = candidate.primary.dateModifiedSeconds,
+            )?.isMotionPhoto
+        } else {
+            null
+        }
+
+        val shouldSkipMotionProbe = when (candidate.mediaType) {
+            MediaType.MOTION_PHOTO -> !target.stripMotionPhotoVideo
+            MediaType.PHOTO -> cachedIsMotionPhoto == false ||
+                (cachedIsMotionPhoto == true && !target.stripMotionPhotoVideo)
+            else -> true
+        }
+
+        val motionResult = if (!shouldSkipMotionProbe) {
+            motionPhotoProcessor.inspectAndMaybeStrip(candidate.primary, target.stripMotionPhotoVideo).also { result ->
+                val probedHash = result.originalSha256
+                if (probedHash != null) {
+                    probeCache.update(
+                        uriString = candidate.primary.uriString,
+                        sizeBytes = candidate.primary.sizeBytes,
+                        dateModifiedSeconds = candidate.primary.dateModifiedSeconds,
+                    ) { existing ->
+                        (existing ?: MediaProbeCacheEntry(
+                            sizeBytes = candidate.primary.sizeBytes,
+                            dateModifiedSeconds = candidate.primary.dateModifiedSeconds,
+                        )).copy(
+                            sha256 = probedHash,
+                            isMotionPhoto = result.isMotionPhoto,
+                        )
+                    }
+                }
+            }
         } else {
             null
         }
@@ -488,24 +592,43 @@ class SyncEngine(
         val strippedStatic: Boolean
         val strippedBytes: ByteArray?
 
-        if (motionResult != null && motionResult.isMotionPhoto) {
-            effectiveMediaType = MediaType.MOTION_PHOTO
-            originalSha256 = motionResult.originalSha256 ?: entry.originalSha256
-            if (target.stripMotionPhotoVideo && motionResult.strippedBytes != null) {
+        when {
+            candidate.mediaType == MediaType.LIVE_PHOTO_PAIR && target.stripMotionPhotoVideo -> {
+                effectiveMediaType = MediaType.PHOTO
+                originalSha256 = entry.originalSha256
+                payloadSha256 = entry.originalSha256
                 strippedStatic = true
-                strippedBytes = motionResult.strippedBytes
-                payloadSha256 = motionResult.payloadSha256 ?: HashUtils.sha256Hex(strippedBytes)
-            } else {
+                strippedBytes = null
+            }
+            motionResult != null && motionResult.isMotionPhoto -> {
+                effectiveMediaType = MediaType.MOTION_PHOTO
+                originalSha256 = motionResult.originalSha256 ?: entry.originalSha256
+                if (target.stripMotionPhotoVideo && motionResult.strippedBytes != null) {
+                    strippedStatic = true
+                    strippedBytes = motionResult.strippedBytes
+                    payloadSha256 = motionResult.payloadSha256 ?: HashUtils.sha256Hex(strippedBytes)
+                } else {
+                    strippedStatic = false
+                    strippedBytes = null
+                    payloadSha256 = originalSha256
+                }
+            }
+            candidate.mediaType == MediaType.PHOTO &&
+                cachedIsMotionPhoto == true &&
+                !target.stripMotionPhotoVideo -> {
+                effectiveMediaType = MediaType.MOTION_PHOTO
+                originalSha256 = entry.originalSha256
+                payloadSha256 = entry.originalSha256
                 strippedStatic = false
                 strippedBytes = null
-                payloadSha256 = originalSha256
             }
-        } else {
-            effectiveMediaType = candidate.mediaType
-            originalSha256 = entry.originalSha256
-            payloadSha256 = entry.originalSha256
-            strippedStatic = false
-            strippedBytes = null
+            else -> {
+                effectiveMediaType = candidate.mediaType
+                originalSha256 = entry.originalSha256
+                payloadSha256 = entry.originalSha256
+                strippedStatic = false
+                strippedBytes = null
+            }
         }
 
         val companionRef = if (effectiveMediaType == MediaType.LIVE_PHOTO_PAIR) {
@@ -516,7 +639,11 @@ class SyncEngine(
         } else {
             null
         }
-        val companionOriginalSha256 = companionRef?.openInputStream()?.use { HashUtils.sha256Hex(it) }
+        val companionOriginalSha256 = if (companionRef != null) {
+            entry.companionOriginalSha256 ?: getOrComputeSha256(companionRef)
+        } else {
+            null
+        }
         val companionPayloadSha256 = companionOriginalSha256
         val companionFilename = companionRef?.filename
 
@@ -810,9 +937,33 @@ class SyncEngine(
         }
     }
 
+    private fun getOrComputeSha256(file: MediaFileRef): String {
+        val cached = probeCache.get(
+            uriString = file.uriString,
+            sizeBytes = file.sizeBytes,
+            dateModifiedSeconds = file.dateModifiedSeconds,
+        )?.sha256
+        if (cached != null) {
+            return cached
+        }
+        val computed = file.openInputStream().use { HashUtils.sha256Hex(it) }
+        probeCache.update(
+            uriString = file.uriString,
+            sizeBytes = file.sizeBytes,
+            dateModifiedSeconds = file.dateModifiedSeconds,
+        ) { existing ->
+            (existing ?: MediaProbeCacheEntry(
+                sizeBytes = file.sizeBytes,
+                dateModifiedSeconds = file.dateModifiedSeconds,
+            )).copy(sha256 = computed)
+        }
+        return computed
+    }
+
     private data class HashedCandidate(
         val candidate: MediaCandidate,
         val originalSha256: String,
+        val companionOriginalSha256: String? = null,
     )
 
     companion object {
