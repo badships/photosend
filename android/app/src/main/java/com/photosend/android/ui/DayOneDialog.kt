@@ -82,7 +82,7 @@ fun DayOneDialog(
 
                 DayOneOptionCard(
                     title = "仅同步新照片（推荐）",
-                    description = "仅扫描并向接收端登记现有照片指纹（零媒体上传），之后只同步新拍摄内容。",
+                    description = "秒级建立本机目录快照（无需联网与读盘、零媒体上传），之后仅同步新拍摄内容。",
                     selected = selectedChoice == DayOneChoice.NEW_ONLY,
                     enabled = !state.isSubmitting,
                     onClick = { selectedChoice = DayOneChoice.NEW_ONLY },
@@ -143,7 +143,7 @@ fun DayOneDialog(
 }
 
 @Composable
-private fun DayOneOptionCard(
+internal fun DayOneOptionCard(
     title: String,
     description: String,
     selected: Boolean,

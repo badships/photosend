@@ -16,6 +16,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
@@ -24,20 +25,28 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.photosend.android.model.DEFAULT_SELECTED_FOLDERS
 import com.photosend.android.model.MediaFolderInfo
 import com.photosend.android.model.Target
@@ -49,6 +58,8 @@ fun TargetSettingsScreen(
     settingsState: TargetSettingsUiState,
     onLoadFolders: (String) -> Unit,
     onToggleFolder: (String, Boolean) -> Unit,
+    onConfirmFolderPrompt: (FolderEnableChoice) -> Unit,
+    onDismissFolderPrompt: () -> Unit,
     onStripMotionPhotoChange: (Boolean) -> Unit,
     onSkipRawDngChange: (Boolean) -> Unit,
     onBackgroundSyncChange: (Boolean) -> Unit,
@@ -56,6 +67,17 @@ fun TargetSettingsScreen(
 ) {
     LaunchedEffect(target.id) {
         onLoadFolders(target.id)
+    }
+
+    val pendingPrompt = settingsState.pendingFolderPrompt?.takeIf { it.targetId == target.id }
+    if (pendingPrompt != null) {
+        FolderEnableDialog(
+            folder = pendingPrompt.folder,
+            isSubmitting = settingsState.isApplyingFolderChoice,
+            errorMessage = settingsState.folderActionError,
+            onConfirm = onConfirmFolderPrompt,
+            onDismiss = onDismissFolderPrompt,
+        )
     }
 
     Scaffold(
@@ -123,7 +145,10 @@ fun TargetSettingsScreen(
                     if (settingsState.isLoadingFolders) {
                         CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
                     } else {
-                        TextButton(onClick = { onLoadFolders(target.id) }) {
+                        TextButton(
+                            onClick = { onLoadFolders(target.id) },
+                            enabled = !settingsState.isApplyingFolderChoice,
+                        ) {
                             Text("刷新")
                         }
                     }
@@ -131,6 +156,13 @@ fun TargetSettingsScreen(
                 if (settingsState.folderError != null) {
                     Text(
                         text = settingsState.folderError,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+                if (pendingPrompt == null && settingsState.folderActionError != null) {
+                    Text(
+                        text = settingsState.folderActionError,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error,
                     )
@@ -145,6 +177,7 @@ fun TargetSettingsScreen(
                     folder = folder,
                     checked = folder.relativePath in target.selectedFolders,
                     isDefault = folder.relativePath in DEFAULT_SELECTED_FOLDERS,
+                    enabled = !settingsState.isApplyingFolderChoice,
                     onCheckedChange = { checked ->
                         onToggleFolder(folder.relativePath, checked)
                     },
@@ -224,16 +257,124 @@ private fun SettingSwitchRow(
 }
 
 @Composable
+private fun FolderEnableDialog(
+    folder: MediaFolderInfo,
+    isSubmitting: Boolean,
+    errorMessage: String?,
+    onConfirm: (FolderEnableChoice) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var selectedChoice by rememberSaveable(folder.relativePath) {
+        mutableStateOf(FolderEnableChoice.NEW_ONLY)
+    }
+
+    Dialog(
+        onDismissRequest = {
+            if (!isSubmitting) {
+                onDismiss()
+            }
+        },
+        properties = DialogProperties(
+            dismissOnBackPress = !isSubmitting,
+            dismissOnClickOutside = !isSubmitting,
+        ),
+    ) {
+        Surface(
+            shape = MaterialTheme.shapes.large,
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 6.dp,
+            modifier = Modifier
+                .fillMaxWidth()
+                .semantics { contentDescription = "新增同步目录方式选择弹窗" },
+        ) {
+            Column(
+                modifier = Modifier.padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    text = "添加目录「${folder.displayName}」",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = "目录 ${folder.relativePath} 当前有 ${folder.itemCount} 项。请选择如何处理其中现有文件。",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+
+                DayOneOptionCard(
+                    title = "仅同步以后新增（推荐）",
+                    description = "秒级建立该目录现有 ${folder.itemCount} 项的本机快照（零读盘、零上传），之后仅同步新增内容。",
+                    selected = selectedChoice == FolderEnableChoice.NEW_ONLY,
+                    enabled = !isSubmitting,
+                    onClick = { selectedChoice = FolderEnableChoice.NEW_ONLY },
+                )
+
+                DayOneOptionCard(
+                    title = "同步现有 ${folder.itemCount} 项",
+                    description = "不改动既有基线，直接勾选该目录并在下次同步时上传其中现有内容。",
+                    selected = selectedChoice == FolderEnableChoice.INCLUDE_EXISTING,
+                    enabled = !isSubmitting,
+                    onClick = { selectedChoice = FolderEnableChoice.INCLUDE_EXISTING },
+                )
+
+                if (isSubmitting) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        Text(
+                            text = "正在处理，请稍候…",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+
+                if (errorMessage != null) {
+                    Text(
+                        text = errorMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(4.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(
+                        onClick = onDismiss,
+                        enabled = !isSubmitting,
+                    ) {
+                        Text("取消")
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Button(
+                        onClick = { onConfirm(selectedChoice) },
+                        enabled = !isSubmitting,
+                        modifier = Modifier.semantics { contentDescription = "确认添加目录方式" },
+                    ) {
+                        Text(if (isSubmitting) "正在处理…" else "确认")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun FolderSelectionRow(
     folder: MediaFolderInfo,
     checked: Boolean,
     isDefault: Boolean,
+    enabled: Boolean,
     onCheckedChange: (Boolean) -> Unit,
 ) {
     Card(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable { onCheckedChange(!checked) },
+            .clickable(enabled = enabled) { onCheckedChange(!checked) },
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surface,
         ),
@@ -246,6 +387,7 @@ private fun FolderSelectionRow(
         ) {
             Checkbox(
                 checked = checked,
+                enabled = enabled,
                 onCheckedChange = onCheckedChange,
                 modifier = Modifier.semantics {
                     contentDescription = "目录 ${folder.relativePath}"

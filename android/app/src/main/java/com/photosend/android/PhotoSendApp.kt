@@ -5,6 +5,7 @@ import android.content.Context
 import android.os.Build
 import com.photosend.android.data.DataStoreTargetRepository
 import com.photosend.android.data.DataStoreUploadCheckpointStore
+import com.photosend.android.data.FileLocalBaselineStore
 import com.photosend.android.data.FileMediaProbeCache
 import com.photosend.android.data.KeystoreTokenStore
 import com.photosend.android.media.ExifMetadataReader
@@ -46,6 +47,9 @@ class DefaultAppContainer(
     private val mediaProbeCache = FileMediaProbeCache(
         File(appContext.noBackupFilesDir, FileMediaProbeCache.DEFAULT_FILE_NAME),
     )
+    private val localBaselineStore = FileLocalBaselineStore(
+        File(appContext.noBackupFilesDir, FileLocalBaselineStore.DEFAULT_DIR_NAME),
+    )
     private val mediaPairingEngine = MediaPairingEngine(
         motionPhotoProcessor = motionPhotoParser,
         probeCache = mediaProbeCache,
@@ -72,6 +76,7 @@ class DefaultAppContainer(
         endpointResolver = endpointResolver,
         deviceNameProvider = { defaultDeviceName() },
         probeCache = mediaProbeCache,
+        localBaselineStore = localBaselineStore,
     )
 
     override val backgroundSyncScheduler: BackgroundSyncScheduler =

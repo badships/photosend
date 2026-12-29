@@ -98,6 +98,12 @@ fun PhotoSendNavHost(
                     onToggleFolder = { path, checked ->
                         viewModel.toggleFolder(target.id, path, checked)
                     },
+                    onConfirmFolderPrompt = { choice ->
+                        viewModel.confirmPendingFolderPrompt(choice)
+                    },
+                    onDismissFolderPrompt = {
+                        viewModel.dismissPendingFolderPrompt()
+                    },
                     onStripMotionPhotoChange = { enabled ->
                         viewModel.setStripMotionPhotoVideo(target.id, enabled)
                     },

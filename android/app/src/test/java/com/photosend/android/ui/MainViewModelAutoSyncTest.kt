@@ -5,6 +5,7 @@ import com.photosend.android.model.BackgroundSyncScheduler
 import com.photosend.android.model.DayOneChoice
 import com.photosend.android.model.MediaCandidate
 import com.photosend.android.model.MediaFolderInfo
+import com.photosend.android.model.MediaIndexEntry
 import com.photosend.android.model.MediaScanner
 import com.photosend.android.model.SyncCoordinator
 import com.photosend.android.model.SyncPhase
@@ -406,6 +407,11 @@ class MainViewModelAutoSyncTest {
         override suspend fun applyDayOneChoice(targetId: String, choice: DayOneChoice): SyncResult =
             SyncResult.Success(SyncSummary(targetId = targetId))
 
+        override suspend fun enableFolderWithBaseline(
+            targetId: String,
+            relativeFolder: String,
+        ): Result<Target> = Result.failure(UnsupportedOperationException())
+
         override suspend fun syncTarget(targetId: String): SyncResult =
             SyncResult.Success(SyncSummary(targetId = targetId))
 
@@ -419,6 +425,17 @@ class MainViewModelAutoSyncTest {
         override val syncCoordinator: SyncCoordinator,
     ) : AppContainer {
         override val mediaScanner: MediaScanner = object : MediaScanner {
+            override suspend fun scanIndex(
+                selectedFolders: Set<String>,
+                skipRawDng: Boolean,
+            ): List<MediaIndexEntry> = emptyList()
+
+            override suspend fun probeAndPair(
+                entries: List<MediaIndexEntry>,
+                selectedFolders: Set<String>,
+                skipRawDng: Boolean,
+            ): List<MediaCandidate> = emptyList()
+
             override suspend fun scanCandidates(
                 selectedFolders: Set<String>,
                 skipRawDng: Boolean,

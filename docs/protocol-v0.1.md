@@ -262,6 +262,8 @@ Checks which candidate `original_sha256` hashes already exist in this receiver's
 
 Idempotently registers Day-1 baseline fingerprints when a newly paired sender chooses **"Sync new photos only"**. Zero media bytes are uploaded.
 
+> **Endpoint Status & Android v0.1 Note**: `POST /api/v1/fingerprints/baseline` remains a first-class protocol endpoint for senders that build server-side baselines and for registering companion video fingerprints (e.g., when uploading only the static image for Motion Photos / Live Photos). For near-instant Day-1 initialization under **"Sync new photos only"**, Android v0.1 instead captures a zero-disk-read, zero-network local physical-file dual-key snapshot (per-target, fail-closed, with no timestamp watermark) rather than hashing existing media and calling this endpoint during onboarding; the client retains `POST /api/v1/fingerprints/baseline` for companion video fingerprint registration in static-only mode.
+
 - **Request Body**:
 
 ```json
@@ -455,7 +457,7 @@ Verifies staged payload integrity, enforces anti-resurrection deduplication, ing
 
 1. **Pair**: Sender scans QR (`v: 1`), validates `lan_host` / `tailscale_host` against Section 1.2, calls `POST /api/v1/pair`, stores `device_token` securely.
 2. **Day-1 Choice**:
-   - *"Sync new photos only"* (default): sender hashes existing camera media and calls `POST /api/v1/fingerprints/baseline` in batches of up to 1000 items.
+   - *"Sync new photos only"* (default): zero media bytes are uploaded. As the first-class protocol flow, senders may hash existing camera media and call `POST /api/v1/fingerprints/baseline` in batches of up to 1000 items. In Android v0.1, this choice instead captures a zero-disk-read, zero-network local physical-file dual-key snapshot (per-target, fail-closed) for near-instant initialization, while keeping `POST /api/v1/fingerprints/baseline` active for other clients and for registering companion video fingerprints in static-only mode.
    - *"Sync all existing photos"*: sender skips baseline and proceeds straight to sync.
 3. **Sync Cycle**:
    - Probe `GET /api/v1/health` on `lan_host` (2s timeout), falling back to `tailscale_host` if unreachable.

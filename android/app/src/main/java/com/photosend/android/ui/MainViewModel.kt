@@ -4,6 +4,7 @@ import android.os.Build
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.photosend.android.media.MediaPairingEngine
 import com.photosend.android.model.AppContainer
 import com.photosend.android.model.DEFAULT_SELECTED_FOLDERS
 import com.photosend.android.model.DayOneChoice
@@ -42,11 +43,24 @@ data class DayOneUiState(
     val errorMessage: String? = null,
 )
 
+enum class FolderEnableChoice {
+    NEW_ONLY,
+    INCLUDE_EXISTING,
+}
+
+data class PendingFolderPrompt(
+    val targetId: String,
+    val folder: MediaFolderInfo,
+)
+
 data class TargetSettingsUiState(
     val targetId: String? = null,
     val availableFolders: List<MediaFolderInfo> = emptyList(),
     val isLoadingFolders: Boolean = false,
     val folderError: String? = null,
+    val pendingFolderPrompt: PendingFolderPrompt? = null,
+    val isApplyingFolderChoice: Boolean = false,
+    val folderActionError: String? = null,
 )
 
 class MainViewModel(
@@ -174,6 +188,8 @@ class MainViewModel(
     }
 
     fun loadFoldersForTarget(targetId: String) {
+        val previous = _settingsState.value
+        if (previous.isApplyingFolderChoice && previous.targetId == targetId) return
         val currentTarget = targets.value.firstOrNull { it.id == targetId }
         _settingsState.value = TargetSettingsUiState(
             targetId = targetId,
@@ -188,36 +204,159 @@ class MainViewModel(
                 }
                 val latestSelected = targets.value.firstOrNull { it.id == targetId }?.selectedFolders
                     ?: DEFAULT_SELECTED_FOLDERS
-                _settingsState.value = TargetSettingsUiState(
-                    targetId = targetId,
-                    availableFolders = mergeFolders(scanned, latestSelected),
-                    isLoadingFolders = false,
-                )
+                _settingsState.update { current ->
+                    if (current.targetId != targetId) {
+                        current
+                    } else {
+                        current.copy(
+                            availableFolders = mergeFolders(scanned, latestSelected),
+                            isLoadingFolders = false,
+                            folderError = null,
+                        )
+                    }
+                }
             } catch (e: Exception) {
                 val latestSelected = targets.value.firstOrNull { it.id == targetId }?.selectedFolders
                     ?: DEFAULT_SELECTED_FOLDERS
-                _settingsState.value = TargetSettingsUiState(
-                    targetId = targetId,
-                    availableFolders = mergeFolders(emptyList(), latestSelected),
-                    isLoadingFolders = false,
-                    folderError = sanitizeErrorMessage(e.message, "无法读取相册目录列表"),
-                )
+                _settingsState.update { current ->
+                    if (current.targetId != targetId) {
+                        current
+                    } else {
+                        current.copy(
+                            availableFolders = mergeFolders(emptyList(), latestSelected),
+                            isLoadingFolders = false,
+                            folderError = sanitizeErrorMessage(e.message, "无法读取相册目录列表"),
+                        )
+                    }
+                }
             }
         }
     }
 
     fun toggleFolder(targetId: String, relativePath: String, selected: Boolean) {
+        val state = _settingsState.value
+        if (state.isApplyingFolderChoice) return
         val normalized = normalizeFolderPath(relativePath)
         if (normalized.isEmpty()) return
+
+        val target = targets.value.firstOrNull { it.id == targetId }
+        val alreadySelected = target?.selectedFolders?.any { normalizeFolderPath(it) == normalized } == true
+        if (selected && target != null && target.usesLocalBaseline && !alreadySelected) {
+            val folder = state.availableFolders
+                .firstOrNull { normalizeFolderPath(it.relativePath) == normalized }
+                ?.copy(relativePath = normalized)
+            if (folder != null && folder.itemCount > 0) {
+                _settingsState.update {
+                    it.copy(
+                        pendingFolderPrompt = PendingFolderPrompt(
+                            targetId = targetId,
+                            folder = folder,
+                        ),
+                        folderActionError = null,
+                    )
+                }
+                return
+            }
+        }
+
+        _settingsState.update { it.copy(folderActionError = null) }
         viewModelScope.launch(Dispatchers.IO) {
-            appContainer.targetRepository.updateTarget(targetId) { target ->
-                val updated = target.selectedFolders.toMutableSet()
+            appContainer.targetRepository.updateTarget(targetId) { current ->
+                val updated = current.selectedFolders.toMutableSet()
                 if (selected) {
                     updated.add(normalized)
                 } else {
-                    updated.remove(normalized)
+                    updated.removeAll { normalizeFolderPath(it) == normalized }
                 }
-                target.copy(selectedFolders = updated)
+                current.copy(selectedFolders = updated)
+            }
+        }
+    }
+
+    fun dismissPendingFolderPrompt() {
+        if (_settingsState.value.isApplyingFolderChoice) return
+        _settingsState.update {
+            it.copy(
+                pendingFolderPrompt = null,
+                folderActionError = null,
+            )
+        }
+    }
+
+    fun confirmPendingFolderPrompt(choice: FolderEnableChoice) {
+        val state = _settingsState.value
+        if (state.isApplyingFolderChoice) return
+        val pending = state.pendingFolderPrompt ?: return
+        val normalized = normalizeFolderPath(pending.folder.relativePath)
+        if (normalized.isEmpty()) {
+            dismissPendingFolderPrompt()
+            return
+        }
+
+        _settingsState.update {
+            it.copy(
+                isApplyingFolderChoice = true,
+                folderActionError = null,
+            )
+        }
+
+        viewModelScope.launch {
+            when (choice) {
+                FolderEnableChoice.NEW_ONLY -> {
+                    val result = withContext(Dispatchers.IO) {
+                        appContainer.syncCoordinator.enableFolderWithBaseline(
+                            targetId = pending.targetId,
+                            relativeFolder = normalized,
+                        )
+                    }
+                    result.fold(
+                        onSuccess = {
+                            _settingsState.update { current ->
+                                if (current.targetId != pending.targetId && current.targetId != null) {
+                                    current
+                                } else {
+                                    current.copy(
+                                        pendingFolderPrompt = null,
+                                        isApplyingFolderChoice = false,
+                                        folderActionError = null,
+                                    )
+                                }
+                            }
+                        },
+                        onFailure = { error ->
+                            val sanitized = sanitizeErrorMessage(error.message, "新增目录快照失败，请重试")
+                            _settingsState.update { current ->
+                                if (current.targetId != pending.targetId && current.targetId != null) {
+                                    current
+                                } else {
+                                    current.copy(
+                                        isApplyingFolderChoice = false,
+                                        folderActionError = sanitized,
+                                    )
+                                }
+                            }
+                        },
+                    )
+                }
+
+                FolderEnableChoice.INCLUDE_EXISTING -> {
+                    withContext(Dispatchers.IO) {
+                        appContainer.targetRepository.updateTarget(pending.targetId) { current ->
+                            current.copy(selectedFolders = current.selectedFolders + normalized)
+                        }
+                    }
+                    _settingsState.update { current ->
+                        if (current.targetId != pending.targetId && current.targetId != null) {
+                            current
+                        } else {
+                            current.copy(
+                                pendingFolderPrompt = null,
+                                isApplyingFolderChoice = false,
+                                folderActionError = null,
+                            )
+                        }
+                    }
+                }
             }
         }
     }
@@ -291,7 +430,7 @@ class MainViewModel(
     }
 
     private fun normalizeFolderPath(path: String): String {
-        return path.trim().replace('\\', '/').trim('/')
+        return MediaPairingEngine.normalizeRelativeFolder(path)
     }
 
     class Factory(

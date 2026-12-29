@@ -50,12 +50,85 @@ interface UploadCheckpointStore {
  * Read-only media discovery and folder listing contract.
  */
 interface MediaScanner {
-    suspend fun scanCandidates(
+    /**
+     * Stage 1: pure metadata index scan without opening file streams or accessing probe cache.
+     */
+    suspend fun scanIndex(
+        selectedFolders: Set<String>,
+        skipRawDng: Boolean,
+    ): List<MediaIndexEntry>
+
+    /**
+     * Stage 2: probe EXIF / MotionPhoto / video metadata for selected index entries and pair them.
+     */
+    suspend fun probeAndPair(
+        entries: List<MediaIndexEntry>,
         selectedFolders: Set<String>,
         skipRawDng: Boolean,
     ): List<MediaCandidate>
 
+    suspend fun scanCandidates(
+        selectedFolders: Set<String>,
+        skipRawDng: Boolean,
+    ): List<MediaCandidate> = probeAndPair(
+        entries = scanIndex(selectedFolders, skipRawDng),
+        selectedFolders = selectedFolders,
+        skipRawDng = skipRawDng,
+    )
+
     suspend fun listFolders(): List<MediaFolderInfo>
+}
+
+/**
+ * Thrown when a persisted local baseline snapshot is missing, unreadable, non-regular,
+ * or contains corrupted/invalid entries (Fail-Closed).
+ */
+class LocalBaselineException(
+    message: String,
+    cause: Throwable? = null,
+) : RuntimeException(message, cause)
+
+/**
+ * Per-target physical file snapshot store.
+ */
+interface LocalBaselineStore {
+    /**
+     * Loads all entries for [targetId].
+     * Returns `null` if no baseline file exists for [targetId].
+     * Throws [LocalBaselineException] if the file exists but cannot be read, is not a regular file,
+     * or contains any corrupted/truncated/invalid line.
+     */
+    fun load(targetId: String): List<LocalBaselineEntry>?
+
+    /**
+     * Atomically replaces the baseline for [targetId] with [entries].
+     * On failure, throws and must leave any prior baseline intact while cleaning up temp files.
+     */
+    fun save(targetId: String, entries: List<LocalBaselineEntry>)
+
+    /**
+     * Deletes the baseline file and any leftover temp file for [targetId].
+     */
+    fun delete(targetId: String)
+}
+
+/**
+ * Thread-safe in-memory [LocalBaselineStore] for tests and ephemeral use.
+ */
+class InMemoryLocalBaselineStore : LocalBaselineStore {
+    private val baselines = ConcurrentHashMap<String, List<LocalBaselineEntry>>()
+
+    override fun load(targetId: String): List<LocalBaselineEntry>? {
+        return baselines[targetId]?.toList()
+    }
+
+    override fun save(targetId: String, entries: List<LocalBaselineEntry>) {
+        baselines[targetId] = entries.toList()
+    }
+
+    override fun delete(targetId: String) {
+        baselines.remove(targetId)
+    }
 }
 
 /**
@@ -191,6 +264,7 @@ interface SyncCoordinator {
     val progress: StateFlow<Map<String, SyncProgress>>
     suspend fun pair(rawPayloadJson: String, deviceName: String): Result<Target>
     suspend fun applyDayOneChoice(targetId: String, choice: DayOneChoice): SyncResult
+    suspend fun enableFolderWithBaseline(targetId: String, relativeFolder: String): Result<Target>
     suspend fun syncTarget(targetId: String): SyncResult
     suspend fun syncAllEligible(): Map<String, SyncResult>
     suspend fun deleteTarget(targetId: String)

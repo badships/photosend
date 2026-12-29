@@ -12,6 +12,7 @@ import com.photosend.android.model.InMemoryMediaProbeCache
 import com.photosend.android.model.MediaCandidate
 import com.photosend.android.model.MediaFileRef
 import com.photosend.android.model.MediaFolderInfo
+import com.photosend.android.model.MediaIndexEntry
 import com.photosend.android.model.MediaProbeCache
 import com.photosend.android.model.MediaProbeCacheEntry
 import com.photosend.android.model.MediaScanner
@@ -686,6 +687,17 @@ class SyncEngineTest {
 
             val mutableCandidates = CopyOnWriteArrayList(buildCandidates())
             val scanner = object : MediaScanner {
+                override suspend fun scanIndex(
+                    selectedFolders: Set<String>,
+                    skipRawDng: Boolean,
+                ): List<MediaIndexEntry> = emptyList()
+
+                override suspend fun probeAndPair(
+                    entries: List<MediaIndexEntry>,
+                    selectedFolders: Set<String>,
+                    skipRawDng: Boolean,
+                ): List<MediaCandidate> = mutableCandidates.toList()
+
                 override suspend fun scanCandidates(
                     selectedFolders: Set<String>,
                     skipRawDng: Boolean,
@@ -723,13 +735,17 @@ class SyncEngineTest {
                 probeCache = probeCache,
             )
 
-            // 1. First Day-1 NEW_ONLY baseline reads every new file exactly once and fills cache.
-            val baselineRes = engine.applyDayOneChoice("t-cache", DayOneChoice.NEW_ONLY)
-            assertTrue("Expected Success, got $baselineRes", baselineRes is SyncResult.Success)
+            // 1. First ALL_EXISTING sync against seeded ledger reads every new file once and fills cache.
+            receiver.ledger.add(HashUtils.sha256Hex(photoBytes))
+            receiver.ledger.add(HashUtils.sha256Hex(motionBytes))
+            receiver.ledger.add(HashUtils.sha256Hex(livePrimaryBytes))
+            receiver.ledger.add(HashUtils.sha256Hex(liveCompanionBytes))
+            val initialRes = engine.applyDayOneChoice("t-cache", DayOneChoice.ALL_EXISTING)
+            assertTrue("Expected Success, got $initialRes", initialRes is SyncResult.Success)
             assertEquals(1, photoReads.get())
             assertEquals(1, motionReads.get())
             assertEquals(1, livePrimaryReads.get())
-            assertEquals(1, liveCompanionReads.get())
+            assertEquals(0, liveCompanionReads.get())
             assertEquals(0, motionProbeCalls.get())
 
             // 2. Second sync for unchanged files: 0 disk reads and 0 hash recomputations.
@@ -738,7 +754,7 @@ class SyncEngineTest {
             assertEquals(1, photoReads.get())
             assertEquals(1, motionReads.get())
             assertEquals(1, livePrimaryReads.get())
-            assertEquals(1, liveCompanionReads.get())
+            assertEquals(0, liveCompanionReads.get())
             assertEquals(0, motionProbeCalls.get())
 
             // 3. Changing sizeBytes invalidates cache entry and triggers recomputation + upload.
@@ -1024,6 +1040,17 @@ class SyncEngineTest {
 
             val mutableCandidates = CopyOnWriteArrayList(listOf(pairCandidate))
             val scanner = object : MediaScanner {
+                override suspend fun scanIndex(
+                    selectedFolders: Set<String>,
+                    skipRawDng: Boolean,
+                ): List<MediaIndexEntry> = emptyList()
+
+                override suspend fun probeAndPair(
+                    entries: List<MediaIndexEntry>,
+                    selectedFolders: Set<String>,
+                    skipRawDng: Boolean,
+                ): List<MediaCandidate> = mutableCandidates.toList()
+
                 override suspend fun scanCandidates(
                     selectedFolders: Set<String>,
                     skipRawDng: Boolean,
@@ -1380,6 +1407,17 @@ class SyncEngineTest {
             fun buildEngineWithCache(cache: MediaProbeCache): SyncEngine {
                 val pairingEngine = MediaPairingEngine(countingProcessor, cache)
                 val scanner = object : MediaScanner {
+                    override suspend fun scanIndex(
+                        selectedFolders: Set<String>,
+                        skipRawDng: Boolean,
+                    ): List<MediaIndexEntry> = emptyList()
+
+                    override suspend fun probeAndPair(
+                        entries: List<MediaIndexEntry>,
+                        selectedFolders: Set<String>,
+                        skipRawDng: Boolean,
+                    ): List<MediaCandidate> = scanCandidates(selectedFolders, skipRawDng)
+
                     override suspend fun scanCandidates(
                         selectedFolders: Set<String>,
                         skipRawDng: Boolean,
@@ -1760,6 +1798,17 @@ class SyncEngineTest {
     private class FakeMediaScanner(
         private val items: List<MediaCandidate>,
     ) : MediaScanner {
+        override suspend fun scanIndex(
+            selectedFolders: Set<String>,
+            skipRawDng: Boolean,
+        ): List<MediaIndexEntry> = emptyList()
+
+        override suspend fun probeAndPair(
+            entries: List<MediaIndexEntry>,
+            selectedFolders: Set<String>,
+            skipRawDng: Boolean,
+        ): List<MediaCandidate> = items
+
         override suspend fun scanCandidates(
             selectedFolders: Set<String>,
             skipRawDng: Boolean,
