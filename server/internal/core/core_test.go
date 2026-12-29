@@ -1,0 +1,1123 @@
+package core
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/badships/photosend/server/internal/protocol"
+	"github.com/badships/photosend/server/internal/sink"
+	"github.com/badships/photosend/server/internal/staging"
+	"github.com/badships/photosend/server/internal/store"
+)
+
+type testEnv struct {
+	t       *testing.T
+	engine  *Engine
+	store   *store.Store
+	staging *staging.Manager
+	sink    *sink.LocalFolderSink
+	destDir string
+	baseURL string
+	client  *http.Client
+	clock   *fakeClock
+}
+
+type fakeClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+}
+
+func newTestEnv(t *testing.T, quotaBytes int64, useDeviceSubdir bool, overrideDest sink.Destination) *testEnv {
+	t.Helper()
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "photosend.db")
+	stageDir := filepath.Join(tmp, "staging")
+	destDir := filepath.Join(tmp, "dest")
+
+	clock := &fakeClock{now: time.Now()}
+
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	mgr, err := staging.NewManager(staging.Options{
+		Dir:        stageDir,
+		QuotaBytes: quotaBytes,
+		Now:        clock.Now,
+	})
+	if err != nil {
+		t.Fatalf("new staging manager: %v", err)
+	}
+
+	localSink, err := sink.NewLocalFolderSink(destDir, useDeviceSubdir)
+	if err != nil {
+		t.Fatalf("new local folder sink: %v", err)
+	}
+
+	dest := sink.Destination(localSink)
+	if overrideDest != nil {
+		dest = overrideDest
+	}
+
+	eng, err := NewEngine(Config{
+		ReceiverName: "Living Room Receiver",
+		Store:        st,
+		Staging:      mgr,
+		Destination:  dest,
+		Now:          clock.Now,
+	})
+	if err != nil {
+		t.Fatalf("new engine: %v", err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- eng.Serve(ln)
+	}()
+
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = eng.Shutdown(ctx)
+		if err := <-done; err != nil && !errors.Is(err, http.ErrServerClosed) {
+			t.Errorf("server exited with unexpected error: %v", err)
+		}
+	})
+
+	return &testEnv{
+		t:       t,
+		engine:  eng,
+		store:   st,
+		staging: mgr,
+		sink:    localSink,
+		destDir: destDir,
+		baseURL: "http://" + ln.Addr().String(),
+		client:  &http.Client{Timeout: 10 * time.Second},
+		clock:   clock,
+	}
+}
+
+func sha256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func (e *testEnv) doJSON(method, path, token string, body any) (*http.Response, []byte) {
+	e.t.Helper()
+	var reader io.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			e.t.Fatalf("marshal request: %v", err)
+		}
+		reader = bytes.NewReader(raw)
+	}
+	return e.doRaw(method, path, token, protocol.ContentTypeJSON, reader)
+}
+
+func (e *testEnv) doRaw(method, path, token, contentType string, body io.Reader) (*http.Response, []byte) {
+	e.t.Helper()
+	req, err := http.NewRequest(method, e.baseURL+path, body)
+	if err != nil {
+		e.t.Fatalf("new request %s %s: %v", method, path, err)
+	}
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := e.client.Do(req)
+	if err != nil {
+		e.t.Fatalf("do request %s %s: %v", method, path, err)
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		e.t.Fatalf("read response %s %s: %v", method, path, err)
+	}
+	if got := resp.Header.Get("Content-Type"); got != protocol.ContentTypeJSON {
+		e.t.Errorf("%s %s: got Content-Type %q, want %q", method, path, got, protocol.ContentTypeJSON)
+	}
+	return resp, data
+}
+
+func assertErrorCode(t *testing.T, resp *http.Response, body []byte, wantStatus int, wantCode protocol.ErrorCode) protocol.ErrorResponse {
+	t.Helper()
+	if resp.StatusCode != wantStatus {
+		t.Fatalf("status=%d want=%d body=%s", resp.StatusCode, wantStatus, string(body))
+	}
+	var errResp protocol.ErrorResponse
+	if err := json.Unmarshal(body, &errResp); err != nil {
+		t.Fatalf("unmarshal error response: %v body=%s", err, string(body))
+	}
+	if errResp.Error.Code != wantCode {
+		t.Fatalf("error.code=%q want=%q body=%s", errResp.Error.Code, wantCode, string(body))
+	}
+	if errResp.Error.Message == "" {
+		t.Fatalf("error.message must be non-empty: %s", string(body))
+	}
+	return errResp
+}
+
+func (e *testEnv) pairDevice(deviceID, deviceName string) protocol.PairResponse {
+	e.t.Helper()
+	resp, body := e.doJSON(http.MethodPost, "/api/v1/pair", "", protocol.PairRequest{
+		PairingToken: e.engine.PairingToken(),
+		DeviceID:     deviceID,
+		DeviceName:   deviceName,
+	})
+	if resp.StatusCode != http.StatusOK {
+		e.t.Fatalf("pair failed: status=%d body=%s", resp.StatusCode, string(body))
+	}
+	var out protocol.PairResponse
+	if err := json.Unmarshal(body, &out); err != nil {
+		e.t.Fatalf("unmarshal pair response: %v", err)
+	}
+	if len(out.DeviceToken) != 64 {
+		e.t.Fatalf("expected 64-char hex device token, got len=%d", len(out.DeviceToken))
+	}
+	return out
+}
+
+func (e *testEnv) uploadBytes(token, uploadID string, part protocol.UploadPart, offset int64, data []byte) (*http.Response, []byte) {
+	e.t.Helper()
+	path := fmt.Sprintf("/api/v1/uploads/%s/chunks?part=%s&offset=%d", uploadID, part, offset)
+	return e.doRaw(http.MethodPut, path, token, protocol.ContentTypeOctetStream, bytes.NewReader(data))
+}
+
+func TestPairAuthRevocationAndRotation(t *testing.T) {
+	env := newTestEnv(t, 0, false, nil)
+
+	var mu sync.Mutex
+	var events []Event
+	unsub := env.engine.Subscribe(func(ev Event) {
+		mu.Lock()
+		events = append(events, ev)
+		mu.Unlock()
+	})
+	defer unsub()
+
+	// Health requires no auth.
+	resp, body := env.doJSON(http.MethodGet, "/api/v1/health", "", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("health status=%d body=%s", resp.StatusCode, string(body))
+	}
+	var health protocol.HealthResponse
+	if err := json.Unmarshal(body, &health); err != nil {
+		t.Fatalf("unmarshal health: %v", err)
+	}
+	if health.Status != "ok" || health.Version != protocol.ProtocolVersion || health.ReceiverName != "Living Room Receiver" {
+		t.Fatalf("unexpected health response: %+v", health)
+	}
+
+	// Wrong pairing token -> 401.
+	resp, body = env.doJSON(http.MethodPost, "/api/v1/pair", "", protocol.PairRequest{
+		PairingToken: "wrong-token",
+		DeviceID:     "dev-bad",
+		DeviceName:   "Rogue",
+	})
+	assertErrorCode(t, resp, body, http.StatusUnauthorized, protocol.ErrorCodeUnauthorized)
+
+	// Pair two independent devices.
+	dev1 := env.pairDevice("dev-1", "Phone One")
+	dev2 := env.pairDevice("dev-2", "Phone Two")
+	if dev1.DeviceToken == dev2.DeviceToken {
+		t.Fatalf("expected independent device tokens")
+	}
+
+	// Unauthenticated / malformed bearer / unknown token -> 401.
+	checkReq := protocol.FingerprintCheckRequest{Hashes: []string{sha256Hex([]byte("x"))}}
+	resp, body = env.doJSON(http.MethodPost, "/api/v1/fingerprints/check", "", checkReq)
+	assertErrorCode(t, resp, body, http.StatusUnauthorized, protocol.ErrorCodeUnauthorized)
+
+	resp, body = env.doRaw(http.MethodPost, "/api/v1/fingerprints/check", "", protocol.ContentTypeJSON, bytes.NewReader([]byte(`{}`)))
+	assertErrorCode(t, resp, body, http.StatusUnauthorized, protocol.ErrorCodeUnauthorized)
+
+	resp, body = env.doJSON(http.MethodPost, "/api/v1/fingerprints/check", "nonexistent-token", checkReq)
+	assertErrorCode(t, resp, body, http.StatusUnauthorized, protocol.ErrorCodeUnauthorized)
+
+	// Both devices succeed initially.
+	resp, body = env.doJSON(http.MethodPost, "/api/v1/fingerprints/check", dev1.DeviceToken, checkReq)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("dev1 check status=%d body=%s", resp.StatusCode, string(body))
+	}
+	resp, body = env.doJSON(http.MethodPost, "/api/v1/fingerprints/check", dev2.DeviceToken, checkReq)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("dev2 check status=%d body=%s", resp.StatusCode, string(body))
+	}
+
+	// Revoke dev1 -> immediately 401; dev2 unaffected.
+	if err := env.engine.RevokeDevice(context.Background(), dev1.DeviceID); err != nil {
+		t.Fatalf("revoke dev1: %v", err)
+	}
+	resp, body = env.doJSON(http.MethodPost, "/api/v1/fingerprints/check", dev1.DeviceToken, checkReq)
+	assertErrorCode(t, resp, body, http.StatusUnauthorized, protocol.ErrorCodeUnauthorized)
+	resp, body = env.doJSON(http.MethodPost, "/api/v1/fingerprints/check", dev2.DeviceToken, checkReq)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("dev2 should remain authorized, got status=%d body=%s", resp.StatusCode, string(body))
+	}
+
+	// Rotate pairing token invalidates old token and updates PairingPayload.
+	oldToken := env.engine.PairingToken()
+	newToken, err := env.engine.RotatePairingToken()
+	if err != nil {
+		t.Fatalf("rotate token: %v", err)
+	}
+	if newToken == oldToken || len(newToken) != 64 {
+		t.Fatalf("unexpected rotated token: %q", newToken)
+	}
+	resp, body = env.doJSON(http.MethodPost, "/api/v1/pair", "", protocol.PairRequest{
+		PairingToken: oldToken,
+		DeviceID:     "dev-3",
+		DeviceName:   "Phone Three",
+	})
+	assertErrorCode(t, resp, body, http.StatusUnauthorized, protocol.ErrorCodeUnauthorized)
+
+	payload, err := env.engine.PairingPayload("192.168.1.20", "100.64.0.10", 47831)
+	if err != nil {
+		t.Fatalf("pairing payload: %v", err)
+	}
+	if payload.V != 1 || payload.PairingToken != newToken || payload.LANHost != "192.168.1.20" || payload.TailscaleHost != "100.64.0.10" {
+		t.Fatalf("unexpected pairing payload: %+v", payload)
+	}
+	if _, err := env.engine.PairingPayload("198.51.100.1", "", 47831); err == nil {
+		t.Fatalf("expected public IP in pairing payload to be rejected")
+	}
+
+	devices, err := env.engine.ListDevices(context.Background())
+	if err != nil {
+		t.Fatalf("list devices: %v", err)
+	}
+	if len(devices) != 2 {
+		t.Fatalf("expected 2 devices, got %d", len(devices))
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	var pairedCount, revokedCount int
+	for _, ev := range events {
+		switch ev.Type {
+		case EventDevicePaired:
+			pairedCount++
+		case EventDeviceRevoked:
+			revokedCount++
+			if ev.DeviceID != dev1.DeviceID {
+				t.Errorf("unexpected revoked device_id=%q", ev.DeviceID)
+			}
+		}
+	}
+	if pairedCount != 2 || revokedCount != 1 {
+		t.Fatalf("expected 2 paired and 1 revoked events, got paired=%d revoked=%d", pairedCount, revokedCount)
+	}
+}
+
+func TestValidationAndStrictJSONDecoding(t *testing.T) {
+	env := newTestEnv(t, 0, false, nil)
+	dev := env.pairDevice("dev-val", "Validator Phone")
+
+	// Trailing garbage JSON.
+	resp, body := env.doRaw(http.MethodPost, "/api/v1/pair", "", protocol.ContentTypeJSON,
+		strings.NewReader(`{"pairing_token":"x","device_id":"a","device_name":"b"}{"extra":1}`))
+	assertErrorCode(t, resp, body, http.StatusBadRequest, protocol.ErrorCodeInvalidRequest)
+
+	// Oversized request body.
+	big := fmt.Sprintf(`{"pairing_token":"%s","device_id":"a","device_name":"b"}`, strings.Repeat("a", int(maxPairBodyBytes)+1024))
+	resp, body = env.doRaw(http.MethodPost, "/api/v1/pair", "", protocol.ContentTypeJSON, strings.NewReader(big))
+	assertErrorCode(t, resp, body, http.StatusBadRequest, protocol.ErrorCodeInvalidRequest)
+
+	// Invalid hash (uppercase).
+	resp, body = env.doJSON(http.MethodPost, "/api/v1/fingerprints/check", dev.DeviceToken, protocol.FingerprintCheckRequest{
+		Hashes: []string{strings.ToUpper(sha256Hex([]byte("a")))},
+	})
+	assertErrorCode(t, resp, body, http.StatusBadRequest, protocol.ErrorCodeInvalidRequest)
+
+	// Exceeding 1000 batch limit.
+	tooMany := make([]string, protocol.MaxFingerprintBatchSize+1)
+	for i := range tooMany {
+		tooMany[i] = sha256Hex([]byte(fmt.Sprintf("item-%d", i)))
+	}
+	resp, body = env.doJSON(http.MethodPost, "/api/v1/fingerprints/check", dev.DeviceToken, protocol.FingerprintCheckRequest{
+		Hashes: tooMany,
+	})
+	assertErrorCode(t, resp, body, http.StatusBadRequest, protocol.ErrorCodeInvalidRequest)
+
+	// Invalid upload_id.
+	resp, body = env.doJSON(http.MethodGet, "/api/v1/uploads/bad..id!", dev.DeviceToken, nil)
+	assertErrorCode(t, resp, body, http.StatusBadRequest, protocol.ErrorCodeInvalidRequest)
+
+	// Invalid part and negative offset.
+	resp, body = env.doRaw(http.MethodPut, "/api/v1/uploads/up-1/chunks?part=invalid&offset=0", dev.DeviceToken, protocol.ContentTypeOctetStream, bytes.NewReader([]byte("a")))
+	assertErrorCode(t, resp, body, http.StatusBadRequest, protocol.ErrorCodeInvalidRequest)
+
+	resp, body = env.doRaw(http.MethodPut, "/api/v1/uploads/up-1/chunks?part=primary&offset=-1", dev.DeviceToken, protocol.ContentTypeOctetStream, bytes.NewReader([]byte("a")))
+	assertErrorCode(t, resp, body, http.StatusBadRequest, protocol.ErrorCodeInvalidRequest)
+
+	resp, body = env.doRaw(http.MethodPut, "/api/v1/uploads/up-1/chunks?part=primary", dev.DeviceToken, protocol.ContentTypeOctetStream, bytes.NewReader([]byte("a")))
+	assertErrorCode(t, resp, body, http.StatusBadRequest, protocol.ErrorCodeInvalidRequest)
+
+	// Non-live_photo_pair carrying companion fields.
+	h := sha256Hex([]byte("photo"))
+	resp, body = env.doJSON(http.MethodPost, "/api/v1/uploads/up-1/commit", dev.DeviceToken, protocol.CommitRequest{
+		MediaType:               protocol.MediaTypePhoto,
+		Filename:                "IMG_1.jpg",
+		OriginalSHA256:          h,
+		PayloadSHA256:           h,
+		CompanionFilename:       "IMG_1.mov",
+		CompanionOriginalSHA256: sha256Hex([]byte("mov")),
+		CompanionPayloadSHA256:  sha256Hex([]byte("mov")),
+		TakenAt:                 "2026-06-15T10:00:00Z",
+		DeviceName:              "Validator Phone",
+	})
+	assertErrorCode(t, resp, body, http.StatusBadRequest, protocol.ErrorCodeInvalidRequest)
+
+	// Missing upload on commit -> 404.
+	resp, body = env.doJSON(http.MethodPost, "/api/v1/uploads/missing-upload/commit", dev.DeviceToken, protocol.CommitRequest{
+		MediaType:      protocol.MediaTypePhoto,
+		Filename:       "IMG_1.jpg",
+		OriginalSHA256: h,
+		PayloadSHA256:  h,
+		TakenAt:        "2026-06-15T10:00:00Z",
+		DeviceName:     "Validator Phone",
+	})
+	assertErrorCode(t, resp, body, http.StatusNotFound, protocol.ErrorCodeNotFound)
+
+	// Unknown route & wrong method return JSON error envelope.
+	resp, body = env.doJSON(http.MethodGet, "/api/v1/unknown", "", nil)
+	assertErrorCode(t, resp, body, http.StatusNotFound, protocol.ErrorCodeNotFound)
+	resp, body = env.doJSON(http.MethodPost, "/api/v1/health", "", nil)
+	assertErrorCode(t, resp, body, http.StatusMethodNotAllowed, protocol.ErrorCodeInvalidRequest)
+}
+
+func TestResumableChunkUploadAndOffsetMismatch(t *testing.T) {
+	env := newTestEnv(t, 0, true, nil)
+	dev := env.pairDevice("dev-resume", "Resume Phone")
+
+	full := []byte("hello-resumable-world-0123456789")
+	part1 := full[:10]
+	part2 := full[10:]
+	hash := sha256Hex(full)
+	uploadID := "upload-resume-1"
+
+	resp, body := env.uploadBytes(dev.DeviceToken, uploadID, protocol.UploadPartPrimary, 0, part1)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("chunk 1 failed: %d %s", resp.StatusCode, string(body))
+	}
+
+	// Wrong offset returns 409 with received_bytes and preserves staged data.
+	resp, body = env.uploadBytes(dev.DeviceToken, uploadID, protocol.UploadPartPrimary, 4, []byte("BADDATA"))
+	errResp := assertErrorCode(t, resp, body, http.StatusConflict, protocol.ErrorCodeOffsetMismatch)
+	if errResp.Error.ReceivedBytes == nil || *errResp.Error.ReceivedBytes != int64(len(part1)) {
+		t.Fatalf("expected received_bytes=%d, got %+v", len(part1), errResp.Error.ReceivedBytes)
+	}
+
+	// Query upload status.
+	resp, body = env.doJSON(http.MethodGet, "/api/v1/uploads/"+uploadID, dev.DeviceToken, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status failed: %d %s", resp.StatusCode, string(body))
+	}
+	var status protocol.UploadStatusResponse
+	if err := json.Unmarshal(body, &status); err != nil {
+		t.Fatalf("unmarshal status: %v", err)
+	}
+	if status.PrimaryReceivedBytes != int64(len(part1)) || status.CompanionReceivedBytes != 0 {
+		t.Fatalf("unexpected status: %+v", status)
+	}
+
+	// Resume from exact offset and commit.
+	resp, body = env.uploadBytes(dev.DeviceToken, uploadID, protocol.UploadPartPrimary, status.PrimaryReceivedBytes, part2)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("chunk 2 failed: %d %s", resp.StatusCode, string(body))
+	}
+
+	takenAt := time.Date(2026, 3, 20, 8, 15, 30, 0, time.FixedZone("CST", 8*3600))
+	resp, body = env.doJSON(http.MethodPost, "/api/v1/uploads/"+uploadID+"/commit", dev.DeviceToken, protocol.CommitRequest{
+		MediaType:      protocol.MediaTypePhoto,
+		Filename:       "IMG_RESUME.jpg",
+		OriginalSHA256: hash,
+		PayloadSHA256:  hash,
+		TakenAt:        takenAt.Format(time.RFC3339),
+		DeviceName:     "Resume Phone",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("commit failed: %d %s", resp.StatusCode, string(body))
+	}
+
+	// Verify explicit degraded_static: false in raw JSON.
+	var raw map[string]any
+	if err := json.Unmarshal(body, &raw); err != nil {
+		t.Fatalf("unmarshal raw commit: %v", err)
+	}
+	degradedVal, present := raw["degraded_static"]
+	if !present || degradedVal != false {
+		t.Fatalf("expected explicit degraded_static=false, got body=%s", string(body))
+	}
+
+	// Staging cleaned immediately.
+	if _, err := env.staging.Status(uploadID); !errors.Is(err, staging.ErrNotFound) {
+		t.Fatalf("expected staging deleted after commit, got %v", err)
+	}
+
+	// Verify device subdir layout and preserved mtime.
+	finalPath := filepath.Join(env.destDir, "Resume Phone", "2026", "03", "IMG_RESUME.jpg")
+	got, err := os.ReadFile(finalPath)
+	if err != nil {
+		t.Fatalf("read final file: %v", err)
+	}
+	if !bytes.Equal(got, full) {
+		t.Fatalf("content mismatch: got %q want %q", got, full)
+	}
+	info, err := os.Stat(finalPath)
+	if err != nil {
+		t.Fatalf("stat final file: %v", err)
+	}
+	if !info.ModTime().Equal(takenAt) {
+		t.Fatalf("mtime=%v want=%v", info.ModTime(), takenAt)
+	}
+
+	// TodaySyncCount reflects the imported record.
+	count, err := env.engine.TodaySyncCount(context.Background())
+	if err != nil {
+		t.Fatalf("today count: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("expected today count=1, got %d", count)
+	}
+}
+
+func TestStagingQuotaAndOrphanCleanup(t *testing.T) {
+	env := newTestEnv(t, 16, false, nil)
+	dev := env.pairDevice("dev-quota", "Quota Phone")
+
+	// Write 10 bytes ok.
+	resp, body := env.uploadBytes(dev.DeviceToken, "up-q", protocol.UploadPartPrimary, 0, []byte("0123456789"))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("first chunk failed: %d %s", resp.StatusCode, string(body))
+	}
+
+	// Write 10 more bytes (20 > 16) -> 507 quota_exceeded and offset rolled back to 10.
+	resp, body = env.uploadBytes(dev.DeviceToken, "up-q", protocol.UploadPartPrimary, 10, []byte("abcdefghij"))
+	assertErrorCode(t, resp, body, http.StatusInsufficientStorage, protocol.ErrorCodeQuotaExceeded)
+
+	resp, body = env.doJSON(http.MethodGet, "/api/v1/uploads/up-q", dev.DeviceToken, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status failed: %d %s", resp.StatusCode, string(body))
+	}
+	var st protocol.UploadStatusResponse
+	if err := json.Unmarshal(body, &st); err != nil {
+		t.Fatalf("unmarshal status: %v", err)
+	}
+	if st.PrimaryReceivedBytes != 10 {
+		t.Fatalf("expected rolled-back offset 10, got %d", st.PrimaryReceivedBytes)
+	}
+
+	// Advance clock past 24h and verify orphan cleanup removes it.
+	env.clock.Advance(25 * time.Hour)
+	cleaned, err := env.staging.CleanupOrphans(staging.DefaultOrphanMaxAge)
+	if err != nil {
+		t.Fatalf("cleanup orphans: %v", err)
+	}
+	if cleaned == 0 {
+		t.Fatalf("expected orphan cleanup to remove at least 1 session")
+	}
+	resp, body = env.doJSON(http.MethodGet, "/api/v1/uploads/up-q", dev.DeviceToken, nil)
+	assertErrorCode(t, resp, body, http.StatusNotFound, protocol.ErrorCodeNotFound)
+}
+
+func TestDualSHA256AntiResurrectionAndChecksumMismatch(t *testing.T) {
+	env := newTestEnv(t, 0, false, nil)
+	dev := env.pairDevice("dev-sha", "SHA Phone")
+
+	originalBytes := []byte("original-motion-photo-with-video-tail")
+	strippedBytes := []byte("stripped-static-image")
+	originalHash := sha256Hex(originalBytes)
+	strippedHash := sha256Hex(strippedBytes)
+
+	// Upload corrupt bytes -> 422 checksum_mismatch and NOT recorded in ledger.
+	resp, body := env.uploadBytes(dev.DeviceToken, "up-corrupt", protocol.UploadPartPrimary, 0, []byte("corrupted"))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("upload corrupt: %d %s", resp.StatusCode, string(body))
+	}
+	resp, body = env.doJSON(http.MethodPost, "/api/v1/uploads/up-corrupt/commit", dev.DeviceToken, protocol.CommitRequest{
+		MediaType:      protocol.MediaTypeMotionPhoto,
+		Filename:       "MVIMG_1.jpg",
+		OriginalSHA256: originalHash,
+		PayloadSHA256:  strippedHash,
+		TakenAt:        "2026-06-15T10:00:00Z",
+		DeviceName:     "SHA Phone",
+		StrippedStatic: true,
+	})
+	assertErrorCode(t, resp, body, http.StatusUnprocessableEntity, protocol.ErrorCodeChecksumMismatch)
+
+	exists, err := env.store.HasFingerprint(context.Background(), originalHash)
+	if err != nil || exists {
+		t.Fatalf("corrupt upload must not be recorded in ledger: exists=%v err=%v", exists, err)
+	}
+
+	// Upload stripped static image where payload_sha256 != original_sha256.
+	resp, body = env.uploadBytes(dev.DeviceToken, "up-stripped", protocol.UploadPartPrimary, 0, strippedBytes)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("upload stripped: %d %s", resp.StatusCode, string(body))
+	}
+	resp, body = env.doJSON(http.MethodPost, "/api/v1/uploads/up-stripped/commit", dev.DeviceToken, protocol.CommitRequest{
+		MediaType:      protocol.MediaTypeMotionPhoto,
+		Filename:       "MVIMG_1.jpg",
+		OriginalSHA256: originalHash,
+		PayloadSHA256:  strippedHash,
+		TakenAt:        "2026-06-15T10:00:00Z",
+		DeviceName:     "SHA Phone",
+		StrippedStatic: true,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("commit stripped failed: %d %s", resp.StatusCode, string(body))
+	}
+	var imported protocol.CommitResponse
+	if err := json.Unmarshal(body, &imported); err != nil {
+		t.Fatalf("unmarshal imported: %v", err)
+	}
+	if imported.Status != protocol.CommitStatusImported || imported.OriginalSHA256 != originalHash || imported.Destination != protocol.DestinationLocalFolder || imported.DegradedStatic == nil || *imported.DegradedStatic {
+		t.Fatalf("unexpected imported response: %+v", imported)
+	}
+
+	// Re-uploading the original bytes hits anti-resurrection and cleans staging.
+	resp, body = env.uploadBytes(dev.DeviceToken, "up-dup", protocol.UploadPartPrimary, 0, originalBytes)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("upload dup: %d %s", resp.StatusCode, string(body))
+	}
+	resp, body = env.doJSON(http.MethodPost, "/api/v1/uploads/up-dup/commit", dev.DeviceToken, protocol.CommitRequest{
+		MediaType:      protocol.MediaTypeMotionPhoto,
+		Filename:       "MVIMG_1.jpg",
+		OriginalSHA256: originalHash,
+		PayloadSHA256:  originalHash,
+		TakenAt:        "2026-06-15T10:00:00Z",
+		DeviceName:     "SHA Phone",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("commit dup failed: %d %s", resp.StatusCode, string(body))
+	}
+	var dup protocol.CommitResponse
+	if err := json.Unmarshal(body, &dup); err != nil {
+		t.Fatalf("unmarshal dup: %v", err)
+	}
+	if dup.Status != protocol.CommitStatusDuplicate || dup.OriginalSHA256 != originalHash {
+		t.Fatalf("unexpected duplicate response: %+v", dup)
+	}
+	if _, err := env.staging.Status("up-dup"); !errors.Is(err, staging.ErrNotFound) {
+		t.Fatalf("expected staging cleaned on duplicate commit, got %v", err)
+	}
+
+	// Only one file should exist in destDir/2026/06 and no hidden temp files.
+	entries, err := os.ReadDir(filepath.Join(env.destDir, "2026", "06"))
+	if err != nil {
+		t.Fatalf("readdir dest: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 ingested file, got %d", len(entries))
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".photosend-tmp-") {
+			t.Fatalf("unexpected temp file left behind: %s", entry.Name())
+		}
+	}
+
+	// Re-uploading the stripped bytes with the same original_sha256 also returns duplicate.
+	resp, body = env.uploadBytes(dev.DeviceToken, "up-dup-stripped", protocol.UploadPartPrimary, 0, strippedBytes)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("upload dup stripped: %d %s", resp.StatusCode, string(body))
+	}
+	resp, body = env.doJSON(http.MethodPost, "/api/v1/uploads/up-dup-stripped/commit", dev.DeviceToken, protocol.CommitRequest{
+		MediaType:      protocol.MediaTypeMotionPhoto,
+		Filename:       "MVIMG_1.jpg",
+		OriginalSHA256: originalHash,
+		PayloadSHA256:  strippedHash,
+		TakenAt:        "2026-06-15T10:00:00Z",
+		DeviceName:     "SHA Phone",
+		StrippedStatic: true,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("commit dup stripped failed: %d %s", resp.StatusCode, string(body))
+	}
+	var dupStripped protocol.CommitResponse
+	if err := json.Unmarshal(body, &dupStripped); err != nil {
+		t.Fatalf("unmarshal dup stripped: %v", err)
+	}
+	if dupStripped.Status != protocol.CommitStatusDuplicate {
+		t.Fatalf("expected duplicate for stripped re-upload, got %+v", dupStripped)
+	}
+}
+
+func TestLivePhotoPairAndBaselineCompanion(t *testing.T) {
+	env := newTestEnv(t, 0, false, nil)
+	dev := env.pairDevice("dev-live", "Live Phone")
+
+	// Day-1 baseline with live_photo_pair records both primary and companion hashes.
+	basePrimary := sha256Hex([]byte("base-primary"))
+	baseCompanion := sha256Hex([]byte("base-companion"))
+	resp, body := env.doJSON(http.MethodPost, "/api/v1/fingerprints/baseline", dev.DeviceToken, protocol.BaselineRequest{
+		Items: []protocol.BaselineItem{
+			{
+				OriginalSHA256:          basePrimary,
+				CompanionOriginalSHA256: baseCompanion,
+				MediaType:               protocol.MediaTypeLivePhotoPair,
+				TakenAt:                 "2026-06-01T12:00:00Z",
+				Filename:                "BASE.heic",
+			},
+		},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("baseline failed: %d %s", resp.StatusCode, string(body))
+	}
+	var baseResp protocol.BaselineResponse
+	if err := json.Unmarshal(body, &baseResp); err != nil {
+		t.Fatalf("unmarshal baseline: %v", err)
+	}
+	if baseResp.Recorded != 1 || baseResp.AlreadyExisted != 0 {
+		t.Fatalf("unexpected baseline resp: %+v", baseResp)
+	}
+
+	// Check companion hash individually -> existing.
+	resp, body = env.doJSON(http.MethodPost, "/api/v1/fingerprints/check", dev.DeviceToken, protocol.FingerprintCheckRequest{
+		Hashes: []string{baseCompanion, sha256Hex([]byte("unknown"))},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("check failed: %d %s", resp.StatusCode, string(body))
+	}
+	var checkResp protocol.FingerprintCheckResponse
+	if err := json.Unmarshal(body, &checkResp); err != nil {
+		t.Fatalf("unmarshal check: %v", err)
+	}
+	if len(checkResp.Existing) != 1 || checkResp.Existing[0] != baseCompanion || len(checkResp.Missing) != 1 {
+		t.Fatalf("unexpected check resp: %+v", checkResp)
+	}
+
+	// Upload live_photo_pair without companion file -> 422 checksum_mismatch.
+	primaryBytes := []byte("live-primary-heic")
+	companionBytes := []byte("live-companion-mov")
+	pHash := sha256Hex(primaryBytes)
+	cHash := sha256Hex(companionBytes)
+
+	resp, body = env.uploadBytes(dev.DeviceToken, "up-live", protocol.UploadPartPrimary, 0, primaryBytes)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("upload primary: %d %s", resp.StatusCode, string(body))
+	}
+	commitReq := protocol.CommitRequest{
+		MediaType:               protocol.MediaTypeLivePhotoPair,
+		Filename:                "LIVE_1.heic",
+		OriginalSHA256:          pHash,
+		PayloadSHA256:           pHash,
+		CompanionFilename:       "LIVE_1.mov",
+		CompanionOriginalSHA256: cHash,
+		CompanionPayloadSHA256:  cHash,
+		TakenAt:                 "2026-06-15T14:00:00+08:00",
+		DeviceName:              "Live Phone",
+	}
+	resp, body = env.doJSON(http.MethodPost, "/api/v1/uploads/up-live/commit", dev.DeviceToken, commitReq)
+	assertErrorCode(t, resp, body, http.StatusUnprocessableEntity, protocol.ErrorCodeChecksumMismatch)
+
+	// Upload companion and commit successfully.
+	resp, body = env.uploadBytes(dev.DeviceToken, "up-live", protocol.UploadPartCompanion, 0, companionBytes)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("upload companion: %d %s", resp.StatusCode, string(body))
+	}
+	resp, body = env.doJSON(http.MethodPost, "/api/v1/uploads/up-live/commit", dev.DeviceToken, commitReq)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("commit live pair: %d %s", resp.StatusCode, string(body))
+	}
+
+	// Both primary and companion hashes are now in the ledger.
+	resp, body = env.doJSON(http.MethodPost, "/api/v1/fingerprints/check", dev.DeviceToken, protocol.FingerprintCheckRequest{
+		Hashes: []string{pHash, cHash},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("check pair hashes: %d %s", resp.StatusCode, string(body))
+	}
+	checkResp = protocol.FingerprintCheckResponse{}
+	if err := json.Unmarshal(body, &checkResp); err != nil {
+		t.Fatalf("unmarshal pair check: %v", err)
+	}
+	if len(checkResp.Existing) != 2 || len(checkResp.Missing) != 0 {
+		t.Fatalf("expected both pair hashes existing, got %+v", checkResp)
+	}
+}
+
+type flakySink struct {
+	kind     protocol.DestinationKind
+	mu       sync.Mutex
+	failErr  error
+	calls    atomic.Int32
+	delegate sink.Destination
+	gate     chan struct{}
+	entered  chan struct{}
+	degraded bool
+}
+
+func (s *flakySink) Kind() protocol.DestinationKind {
+	return s.kind
+}
+
+func (s *flakySink) Ingest(ctx context.Context, in sink.IngestInput) (sink.IngestResult, error) {
+	s.calls.Add(1)
+	if s.entered != nil {
+		select {
+		case s.entered <- struct{}{}:
+		default:
+		}
+	}
+	if s.gate != nil {
+		<-s.gate
+	}
+	s.mu.Lock()
+	err := s.failErr
+	degraded := s.degraded
+	s.mu.Unlock()
+	if err != nil {
+		return sink.IngestResult{}, err
+	}
+	if s.delegate != nil {
+		res, dErr := s.delegate.Ingest(ctx, in)
+		if dErr != nil {
+			return sink.IngestResult{}, dErr
+		}
+		res.Destination = s.kind
+		if degraded {
+			res.DegradedStatic = true
+		}
+		return res, nil
+	}
+	return sink.IngestResult{Destination: s.kind, DegradedStatic: degraded}, nil
+}
+
+func TestIngestFailureRetrySetDestinationAndEvents(t *testing.T) {
+	fake := &flakySink{
+		kind:    protocol.DestinationApplePhotos,
+		failErr: errors.New("permission denied"),
+	}
+	env := newTestEnv(t, 0, false, fake)
+	dev := env.pairDevice("dev-retry", "Retry Phone")
+
+	var evMu sync.Mutex
+	var events []Event
+	unsub := env.engine.Subscribe(func(ev Event) {
+		evMu.Lock()
+		events = append(events, ev)
+		evMu.Unlock()
+	})
+	defer unsub()
+
+	data := []byte("retry-me-photo-bytes")
+	hash := sha256Hex(data)
+	uploadID := "upload-retry-1"
+
+	resp, body := env.uploadBytes(dev.DeviceToken, uploadID, protocol.UploadPartPrimary, 0, data)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("upload failed: %d %s", resp.StatusCode, string(body))
+	}
+
+	commitReq := protocol.CommitRequest{
+		MediaType:      protocol.MediaTypePhoto,
+		Filename:       "RETRY.jpg",
+		OriginalSHA256: hash,
+		PayloadSHA256:  hash,
+		TakenAt:        "2026-06-15T15:00:00Z",
+		DeviceName:     "Retry Phone",
+	}
+	resp, body = env.doJSON(http.MethodPost, "/api/v1/uploads/"+uploadID+"/commit", dev.DeviceToken, commitReq)
+	assertErrorCode(t, resp, body, http.StatusInternalServerError, protocol.ErrorCodeDestinationError)
+
+	// Ledger untouched, staging preserved, failed record stored.
+	if exists, _ := env.store.HasFingerprint(context.Background(), hash); exists {
+		t.Fatalf("failed ingest must not write ledger")
+	}
+	if _, err := env.staging.Status(uploadID); err != nil {
+		t.Fatalf("expected staging preserved after failure, got %v", err)
+	}
+	failed, err := env.engine.FailedRecords(context.Background())
+	if err != nil || len(failed) != 1 {
+		t.Fatalf("expected 1 failed record, got len=%d err=%v", len(failed), err)
+	}
+
+	// Switch destination to real LocalFolderSink at runtime.
+	if err := env.engine.SetDestination(env.sink); err != nil {
+		t.Fatalf("set destination: %v", err)
+	}
+	if got := env.engine.DestinationKind(); got != protocol.DestinationLocalFolder {
+		t.Fatalf("expected destination=%s, got %s", protocol.DestinationLocalFolder, got)
+	}
+
+	// RetryFailed succeeds against the new active destination, updates ledger, cleans staging.
+	updated, err := env.engine.RetryFailed(context.Background(), failed[0].ID)
+	if err != nil {
+		t.Fatalf("retry failed: %v", err)
+	}
+	if updated.Status != store.RecordStatusImported || updated.Destination != protocol.DestinationLocalFolder {
+		t.Fatalf("unexpected updated record: %+v", updated)
+	}
+	if exists, _ := env.store.HasFingerprint(context.Background(), hash); !exists {
+		t.Fatalf("expected ledger populated after retry")
+	}
+	if _, err := env.staging.Status(uploadID); !errors.Is(err, staging.ErrNotFound) {
+		t.Fatalf("expected staging deleted after retry, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(env.destDir, "2026", "06", "RETRY.jpg")); err != nil {
+		t.Fatalf("expected ingested file on disk: %v", err)
+	}
+
+	recent, err := env.engine.RecentRecords(context.Background(), 10)
+	if err != nil || len(recent) != 1 || recent[0].Status != store.RecordStatusImported {
+		t.Fatalf("unexpected recent records: %+v err=%v", recent, err)
+	}
+
+	// Verify events emitted for failure, destination change, and imported retry.
+	evMu.Lock()
+	defer evMu.Unlock()
+	var sawFailed, sawDestChanged, sawImported bool
+	for _, ev := range events {
+		switch ev.Type {
+		case EventRecordFailed:
+			sawFailed = true
+		case EventDestinationChanged:
+			if ev.Destination == protocol.DestinationLocalFolder {
+				sawDestChanged = true
+			}
+		case EventRecordImported:
+			if ev.Destination == protocol.DestinationLocalFolder {
+				sawImported = true
+			}
+		}
+	}
+	if !sawFailed || !sawDestChanged || !sawImported {
+		t.Fatalf("missing expected events: failed=%v destChanged=%v imported=%v", sawFailed, sawDestChanged, sawImported)
+	}
+}
+
+func TestConcurrentDuplicateCommitsLinearized(t *testing.T) {
+	gate := make(chan struct{})
+	entered := make(chan struct{}, 1)
+	slow := &flakySink{
+		kind:     protocol.DestinationLocalFolder,
+		gate:     gate,
+		entered:  entered,
+		degraded: false,
+	}
+	env := newTestEnv(t, 0, false, slow)
+	slow.delegate = env.sink
+
+	dev := env.pairDevice("dev-race", "Race Phone")
+
+	data := []byte("concurrent-commit-payload")
+	hash := sha256Hex(data)
+
+	const workers = 6
+	for i := 0; i < workers; i++ {
+		uid := fmt.Sprintf("up-race-%d", i)
+		resp, body := env.uploadBytes(dev.DeviceToken, uid, protocol.UploadPartPrimary, 0, data)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("upload %s failed: %d %s", uid, resp.StatusCode, string(body))
+		}
+	}
+
+	var wg sync.WaitGroup
+	var importedCount, duplicateCount atomic.Int32
+	for i := 0; i < workers; i++ {
+		i := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			uid := fmt.Sprintf("up-race-%d", i)
+			resp, body := env.doJSON(http.MethodPost, "/api/v1/uploads/"+uid+"/commit", dev.DeviceToken, protocol.CommitRequest{
+				MediaType:      protocol.MediaTypePhoto,
+				Filename:       "RACE.jpg",
+				OriginalSHA256: hash,
+				PayloadSHA256:  hash,
+				TakenAt:        "2026-06-15T16:00:00Z",
+				DeviceName:     "Race Phone",
+			})
+			if resp.StatusCode != http.StatusOK {
+				t.Errorf("worker %d status=%d body=%s", i, resp.StatusCode, string(body))
+				return
+			}
+			var out protocol.CommitResponse
+			if err := json.Unmarshal(body, &out); err != nil {
+				t.Errorf("worker %d unmarshal: %v", i, err)
+				return
+			}
+			switch out.Status {
+			case protocol.CommitStatusImported:
+				importedCount.Add(1)
+			case protocol.CommitStatusDuplicate:
+				duplicateCount.Add(1)
+			default:
+				t.Errorf("worker %d unexpected status %q", i, out.Status)
+			}
+		}()
+	}
+
+	// Wait until the first goroutine enters Ingest, then release all waiters.
+	<-entered
+	time.Sleep(30 * time.Millisecond)
+	close(gate)
+	wg.Wait()
+
+	if calls := slow.calls.Load(); calls != 1 {
+		t.Fatalf("expected Destination.Ingest called exactly once, got %d", calls)
+	}
+	if importedCount.Load() != 1 || duplicateCount.Load() != workers-1 {
+		t.Fatalf("expected 1 imported and %d duplicates, got imported=%d duplicate=%d",
+			workers-1, importedCount.Load(), duplicateCount.Load())
+	}
+}
+
+func TestRetryFailedEdgeCasesAndReentrantSubscriber(t *testing.T) {
+	fake := &flakySink{
+		kind:    protocol.DestinationApplePhotos,
+		failErr: errors.New("initial failure"),
+	}
+	env := newTestEnv(t, 0, false, fake)
+	dev := env.pairDevice("dev-retry-edge", "Retry Edge Phone")
+
+	// Subscriber calls back into Engine synchronously to verify callbacks run outside locks.
+	var reentrantSawDest atomic.Bool
+	unsub := env.engine.Subscribe(func(ev Event) {
+		if ev.Type == EventRecordFailed || ev.Type == EventRecordImported {
+			if env.engine.DestinationKind().Valid() {
+				reentrantSawDest.Store(true)
+			}
+			_, _ = env.engine.FailedRecords(context.Background())
+		}
+	})
+	defer unsub()
+
+	// Case 1: Retry fails again -> updates error_message, ledger untouched, staging kept.
+	data1 := []byte("retry-fail-twice")
+	hash1 := sha256Hex(data1)
+	resp, body := env.uploadBytes(dev.DeviceToken, "up-retry-fail", protocol.UploadPartPrimary, 0, data1)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("upload 1: %d %s", resp.StatusCode, string(body))
+	}
+	req1 := protocol.CommitRequest{
+		MediaType:      protocol.MediaTypePhoto,
+		Filename:       "FAIL2.jpg",
+		OriginalSHA256: hash1,
+		PayloadSHA256:  hash1,
+		TakenAt:        "2026-06-15T17:00:00Z",
+		DeviceName:     "Retry Edge Phone",
+	}
+	resp, body = env.doJSON(http.MethodPost, "/api/v1/uploads/up-retry-fail/commit", dev.DeviceToken, req1)
+	assertErrorCode(t, resp, body, http.StatusInternalServerError, protocol.ErrorCodeDestinationError)
+
+	failed, err := env.engine.FailedRecords(context.Background())
+	if err != nil || len(failed) != 1 {
+		t.Fatalf("expected 1 failed record, got len=%d err=%v", len(failed), err)
+	}
+	fake.mu.Lock()
+	fake.failErr = errors.New("second failure")
+	fake.mu.Unlock()
+
+	if _, err := env.engine.RetryFailed(context.Background(), failed[0].ID); err == nil {
+		t.Fatalf("expected second retry to fail")
+	}
+	reloaded, err := env.store.GetRecord(context.Background(), failed[0].ID)
+	if err != nil {
+		t.Fatalf("get record: %v", err)
+	}
+	if reloaded.Status != store.RecordStatusFailed || !strings.Contains(reloaded.ErrorMessage, "second failure") {
+		t.Fatalf("expected updated failed error message, got %+v", reloaded)
+	}
+	if exists, _ := env.store.HasFingerprint(context.Background(), hash1); exists {
+		t.Fatalf("failed retry must not touch ledger")
+	}
+
+	// Case 2: Fingerprint already exists in ledger when retrying -> skips Ingest, marks succeeded, deletes staging.
+	data2 := []byte("retry-already-in-ledger")
+	hash2 := sha256Hex(data2)
+	resp, body = env.uploadBytes(dev.DeviceToken, "up-retry-dup", protocol.UploadPartPrimary, 0, data2)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("upload 2: %d %s", resp.StatusCode, string(body))
+	}
+	req2 := protocol.CommitRequest{
+		MediaType:      protocol.MediaTypePhoto,
+		Filename:       "ALREADY.jpg",
+		OriginalSHA256: hash2,
+		PayloadSHA256:  hash2,
+		TakenAt:        "2026-06-15T18:00:00Z",
+		DeviceName:     "Retry Edge Phone",
+	}
+	resp, body = env.doJSON(http.MethodPost, "/api/v1/uploads/up-retry-dup/commit", dev.DeviceToken, req2)
+	assertErrorCode(t, resp, body, http.StatusInternalServerError, protocol.ErrorCodeDestinationError)
+
+	failedRec, err := env.store.RecordFailed(context.Background(), "up-retry-dup", dev.DeviceID, req2, protocol.DestinationApplePhotos, "old err")
+	if err != nil {
+		t.Fatalf("record failed: %v", err)
+	}
+	// Seed ledger via baseline.
+	if _, _, err := env.store.RecordBaseline(context.Background(), dev.DeviceID, []protocol.BaselineItem{{
+		OriginalSHA256: hash2,
+		MediaType:      protocol.MediaTypePhoto,
+		TakenAt:        "2026-06-15T18:00:00Z",
+		Filename:       "ALREADY.jpg",
+	}}); err != nil {
+		t.Fatalf("seed baseline: %v", err)
+	}
+
+	callsBefore := fake.calls.Load()
+	updated, err := env.engine.RetryFailed(context.Background(), failedRec.ID)
+	if err != nil {
+		t.Fatalf("retry already-in-ledger: %v", err)
+	}
+	if fake.calls.Load() != callsBefore {
+		t.Fatalf("expected Ingest skipped when fingerprint already in ledger")
+	}
+	if updated.Status != store.RecordStatusImported {
+		t.Fatalf("expected imported status, got %+v", updated)
+	}
+	if _, err := env.staging.Status("up-retry-dup"); !errors.Is(err, staging.ErrNotFound) {
+		t.Fatalf("expected staging deleted, got %v", err)
+	}
+	if !reentrantSawDest.Load() {
+		t.Fatalf("expected subscriber callback to run without deadlocking")
+	}
+}
+
+func TestConfigAndSetDestinationGuards(t *testing.T) {
+	if _, err := NewEngine(Config{}); err == nil {
+		t.Fatalf("expected error on empty config")
+	}
+	env := newTestEnv(t, 0, false, nil)
+	if err := env.engine.SetDestination(nil); err == nil {
+		t.Fatalf("expected error on nil destination")
+	}
+}
