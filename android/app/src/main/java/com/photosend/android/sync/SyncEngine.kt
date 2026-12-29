@@ -1,0 +1,825 @@
+package com.photosend.android.sync
+
+import com.photosend.android.model.DEFAULT_SELECTED_FOLDERS
+import com.photosend.android.model.DayOneChoice
+import com.photosend.android.model.EndpointResolver
+import com.photosend.android.model.MediaCandidate
+import com.photosend.android.model.MediaScanner
+import com.photosend.android.model.MotionPhotoProcessor
+import com.photosend.android.model.SyncCoordinator
+import com.photosend.android.model.SyncPhase
+import com.photosend.android.model.SyncProgress
+import com.photosend.android.model.SyncResult
+import com.photosend.android.model.SyncSummary
+import com.photosend.android.model.Target
+import com.photosend.android.model.TargetRepository
+import com.photosend.android.model.TokenStore
+import com.photosend.android.model.UploadCheckpoint
+import com.photosend.android.model.UploadCheckpointStore
+import com.photosend.android.network.DisallowedHostException
+import com.photosend.android.protocol.BaselineItem
+import com.photosend.android.protocol.BaselineRequest
+import com.photosend.android.protocol.CommitRequest
+import com.photosend.android.protocol.CommitStatus
+import com.photosend.android.protocol.ErrorCode
+import com.photosend.android.protocol.FingerprintCheckRequest
+import com.photosend.android.protocol.MediaType
+import com.photosend.android.protocol.PairRequest
+import com.photosend.android.protocol.ProtocolConstants
+import com.photosend.android.protocol.ProtocolValidator
+import com.photosend.android.protocol.ReceiverTransport
+import com.photosend.android.protocol.TransportException
+import com.photosend.android.protocol.UploadPart
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.io.ByteArrayInputStream
+import java.io.InputStream
+import java.time.Instant
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * Core PhotoSend v0.1 sync orchestration engine implementing [SyncCoordinator].
+ *
+ * Fully decoupled from OkHttp, Android UI, and ContentResolver so it runs identically
+ * in production and in JVM unit tests backed by MockWebServer.
+ */
+class SyncEngine(
+    private val targetRepository: TargetRepository,
+    private val tokenStore: TokenStore,
+    private val checkpointStore: UploadCheckpointStore,
+    private val mediaScanner: MediaScanner,
+    private val motionPhotoProcessor: MotionPhotoProcessor,
+    private val transport: ReceiverTransport,
+    private val endpointResolver: EndpointResolver,
+    private val deviceNameProvider: () -> String,
+    private val chunkSizeBytes: Int = DEFAULT_CHUNK_SIZE_BYTES,
+    private val clock: () -> Instant = { Instant.now() },
+    private val uuidProvider: () -> String = { UUID.randomUUID().toString() },
+) : SyncCoordinator {
+
+    init {
+        require(chunkSizeBytes > 0) { "chunkSizeBytes must be positive, got $chunkSizeBytes" }
+    }
+
+    private val _progress = MutableStateFlow<Map<String, SyncProgress>>(emptyMap())
+    override val progress: StateFlow<Map<String, SyncProgress>> = _progress.asStateFlow()
+
+    private val targetMutexes = ConcurrentHashMap<String, Mutex>()
+
+    override suspend fun pair(rawPayloadJson: String, deviceName: String): Result<Target> {
+        val targetId = uuidProvider()
+        var tokenSaved = false
+        return try {
+            val payload = ProtocolValidator.parsePairingPayload(rawPayloadJson)
+            val tailscaleHost = payload.tailscaleHost.trim().ifEmpty { null }
+            val probeTarget = Target(
+                id = targetId,
+                name = payload.name,
+                lanHost = payload.lanHost,
+                tailscaleHost = tailscaleHost,
+                port = payload.port,
+                deviceId = uuidProvider(),
+            )
+            val baseUrl = endpointResolver.resolveReachableBaseUrl(probeTarget)
+            val effectiveDeviceName = deviceName.trim()
+                .ifEmpty { deviceNameProvider().trim() }
+                .ifEmpty { DEFAULT_DEVICE_NAME }
+            val pairResponse = transport.pair(
+                baseUrl = baseUrl,
+                request = PairRequest(
+                    pairingToken = payload.pairingToken,
+                    deviceId = probeTarget.deviceId,
+                    deviceName = effectiveDeviceName,
+                ),
+            )
+            tokenStore.saveToken(targetId, pairResponse.deviceToken)
+            tokenSaved = true
+
+            val target = Target(
+                id = targetId,
+                name = pairResponse.receiverName.ifBlank { payload.name },
+                lanHost = payload.lanHost,
+                tailscaleHost = tailscaleHost,
+                port = payload.port,
+                deviceId = pairResponse.deviceId,
+                dayOneModeCompleted = false,
+                selectedFolders = DEFAULT_SELECTED_FOLDERS,
+                stripMotionPhotoVideo = false,
+                skipRawDng = true,
+                backgroundSyncEnabled = false,
+            )
+            targetRepository.upsertTarget(target)
+            Result.success(target)
+        } catch (e: CancellationException) {
+            if (tokenSaved) {
+                runCatching { tokenStore.deleteToken(targetId) }
+            }
+            throw e
+        } catch (e: Exception) {
+            if (tokenSaved) {
+                runCatching { tokenStore.deleteToken(targetId) }
+            }
+            Result.failure(e)
+        }
+    }
+
+    override suspend fun applyDayOneChoice(targetId: String, choice: DayOneChoice): SyncResult {
+        val mutex = mutexFor(targetId)
+        if (!mutex.tryLock()) {
+            return SyncResult.Failure("Sync already in progress for target")
+        }
+        return try {
+            val target = targetRepository.getTarget(targetId)
+                ?: return SyncResult.Failure("Target not found")
+            when (choice) {
+                DayOneChoice.NEW_ONLY -> applyNewOnlyBaselineLocked(target)
+                DayOneChoice.ALL_EXISTING -> {
+                    targetRepository.updateTarget(targetId) {
+                        it.copy(dayOneModeCompleted = true, lastError = null)
+                    }
+                    syncTargetLocked(targetId)
+                }
+            }
+        } finally {
+            mutex.unlock()
+        }
+    }
+
+    override suspend fun syncTarget(targetId: String): SyncResult {
+        val mutex = mutexFor(targetId)
+        if (!mutex.tryLock()) {
+            return SyncResult.Failure("Sync already in progress for target")
+        }
+        return try {
+            syncTargetLocked(targetId)
+        } finally {
+            mutex.unlock()
+        }
+    }
+
+    override suspend fun syncAllEligible(): Map<String, SyncResult> {
+        val eligibleIds = targetRepository.targets.value
+            .filter { it.dayOneModeCompleted }
+            .map { it.id }
+        val results = LinkedHashMap<String, SyncResult>(eligibleIds.size)
+        for (targetId in eligibleIds) {
+            results[targetId] = syncTarget(targetId)
+        }
+        return results
+    }
+
+    override suspend fun deleteTarget(targetId: String) {
+        val mutex = mutexFor(targetId)
+        mutex.withLock {
+            targetRepository.deleteTarget(targetId)
+            tokenStore.deleteToken(targetId)
+            checkpointStore.clearForTarget(targetId)
+            _progress.update { it - targetId }
+        }
+    }
+
+    private suspend fun applyNewOnlyBaselineLocked(target: Target): SyncResult {
+        val targetId = target.id
+        return try {
+            val token = tokenStore.getToken(targetId)
+            if (token.isNullOrEmpty()) {
+                val msg = "Missing device token for target"
+                recordTargetError(targetId, msg)
+                setProgress(targetId, SyncPhase.FAILED, message = msg)
+                return SyncResult.Failure(msg)
+            }
+
+            setProgress(targetId, SyncPhase.PROBING, message = "Connecting to receiver")
+            val baseUrl = endpointResolver.resolveReachableBaseUrl(target)
+
+            setProgress(targetId, SyncPhase.SCANNING, message = "Scanning selected folders")
+            val candidates = mediaScanner.scanCandidates(target.selectedFolders, target.skipRawDng)
+
+            var recordedTotal = 0
+            var alreadyExistedTotal = 0
+
+            if (candidates.isNotEmpty()) {
+                setProgress(
+                    targetId = targetId,
+                    phase = SyncPhase.BASELINING,
+                    currentIndex = 0,
+                    totalCount = candidates.size,
+                    message = "Computing baseline fingerprints",
+                )
+
+                val baselineItems = ArrayList<BaselineItem>(candidates.size)
+                candidates.forEachIndexed { index, candidate ->
+                    val primaryHash = candidate.primary.openInputStream().use { HashUtils.sha256Hex(it) }
+                    val companionHash = if (candidate.mediaType == MediaType.LIVE_PHOTO_PAIR) {
+                        val companion = candidate.companion
+                            ?: throw IllegalArgumentException(
+                                "live_photo_pair candidate '${candidate.primary.filename}' is missing companion video",
+                            )
+                        companion.openInputStream().use { HashUtils.sha256Hex(it) }
+                    } else {
+                        null
+                    }
+                    baselineItems.add(
+                        BaselineItem(
+                            originalSha256 = primaryHash,
+                            companionOriginalSha256 = companionHash,
+                            mediaType = candidate.mediaType,
+                            takenAt = candidate.takenAt,
+                            filename = candidate.primary.filename,
+                        ),
+                    )
+                    setProgress(
+                        targetId = targetId,
+                        phase = SyncPhase.BASELINING,
+                        currentIndex = index + 1,
+                        totalCount = candidates.size,
+                        currentFilename = candidate.primary.filename,
+                    )
+                }
+
+                for (batch in baselineItems.chunked(ProtocolConstants.MAX_FINGERPRINT_BATCH_SIZE)) {
+                    val response = transport.registerBaseline(
+                        baseUrl = baseUrl,
+                        token = token,
+                        request = BaselineRequest(batch),
+                    )
+                    recordedTotal += response.recorded
+                    alreadyExistedTotal += response.alreadyExisted
+                }
+            }
+
+            val completedAt = formatNowRfc3339()
+            targetRepository.updateTarget(targetId) {
+                it.copy(
+                    dayOneModeCompleted = true,
+                    lastSyncAt = completedAt,
+                    lastError = null,
+                )
+            }
+            setProgress(
+                targetId = targetId,
+                phase = SyncPhase.COMPLETED,
+                currentIndex = candidates.size,
+                totalCount = candidates.size,
+                message = "Baseline completed",
+            )
+            SyncResult.Success(
+                SyncSummary(
+                    targetId = targetId,
+                    scannedCount = candidates.size,
+                    baselineRecordedCount = recordedTotal,
+                    baselineAlreadyExistedCount = alreadyExistedTotal,
+                    endpointUsed = baseUrl,
+                    completedAt = completedAt,
+                ),
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val msg = safeErrorMessage(e)
+            recordTargetError(targetId, msg)
+            setProgress(targetId, SyncPhase.FAILED, message = msg)
+            SyncResult.Failure(msg, cause = e)
+        }
+    }
+
+    private suspend fun syncTargetLocked(targetId: String): SyncResult {
+        val target = targetRepository.getTarget(targetId)
+            ?: return SyncResult.Failure("Target not found")
+
+        return try {
+            val token = tokenStore.getToken(targetId)
+            if (token.isNullOrEmpty()) {
+                val msg = "Missing device token for target"
+                recordTargetError(targetId, msg)
+                setProgress(targetId, SyncPhase.FAILED, message = msg)
+                return SyncResult.Failure(msg)
+            }
+
+            setProgress(targetId, SyncPhase.PROBING, message = "Connecting to receiver")
+            val baseUrl = endpointResolver.resolveReachableBaseUrl(target)
+
+            setProgress(targetId, SyncPhase.SCANNING, message = "Scanning selected folders")
+            val candidates = mediaScanner.scanCandidates(target.selectedFolders, target.skipRawDng)
+            if (candidates.isEmpty()) {
+                val completedAt = formatNowRfc3339()
+                targetRepository.updateTarget(targetId) {
+                    it.copy(lastSyncAt = completedAt, lastSyncedCount = 0, lastError = null)
+                }
+                setProgress(targetId, SyncPhase.COMPLETED, currentIndex = 0, totalCount = 0)
+                return SyncResult.Success(
+                    SyncSummary(
+                        targetId = targetId,
+                        scannedCount = 0,
+                        endpointUsed = baseUrl,
+                        completedAt = completedAt,
+                    ),
+                )
+            }
+
+            setProgress(
+                targetId = targetId,
+                phase = SyncPhase.CHECKING,
+                currentIndex = 0,
+                totalCount = candidates.size,
+                message = "Checking receiver ledger",
+            )
+
+            val hashedCandidates = ArrayList<HashedCandidate>(candidates.size)
+            for (candidate in candidates) {
+                val originalHash = candidate.primary.openInputStream().use { HashUtils.sha256Hex(it) }
+                hashedCandidates.add(HashedCandidate(candidate, originalHash))
+            }
+
+            val uniqueHashes = hashedCandidates.map { it.originalSha256 }.distinct()
+            val missingHashes = LinkedHashSet<String>()
+            for (batch in uniqueHashes.chunked(ProtocolConstants.MAX_FINGERPRINT_BATCH_SIZE)) {
+                val checkResp = transport.checkFingerprints(
+                    baseUrl = baseUrl,
+                    token = token,
+                    request = FingerprintCheckRequest(batch),
+                )
+                missingHashes.addAll(checkResp.missing)
+            }
+
+            val seenMissing = HashSet<String>()
+            val toUpload = ArrayList<HashedCandidate>()
+            var duplicateCount = 0
+            for (entry in hashedCandidates) {
+                if (entry.originalSha256 in missingHashes && seenMissing.add(entry.originalSha256)) {
+                    toUpload.add(entry)
+                } else {
+                    duplicateCount++
+                }
+            }
+
+            var uploadedCount = 0
+            var failedCount = 0
+            var lastItemError: Exception? = null
+            val effectiveDeviceName = deviceNameProvider().trim().ifEmpty { DEFAULT_DEVICE_NAME }
+
+            toUpload.forEachIndexed { index, entry ->
+                setProgress(
+                    targetId = targetId,
+                    phase = SyncPhase.UPLOADING,
+                    currentIndex = index,
+                    totalCount = toUpload.size,
+                    currentFilename = entry.candidate.primary.filename,
+                )
+                try {
+                    val status = uploadSingleCandidate(
+                        target = target,
+                        baseUrl = baseUrl,
+                        token = token,
+                        deviceName = effectiveDeviceName,
+                        entry = entry,
+                        itemIndex = index,
+                        totalItems = toUpload.size,
+                    )
+                    when (status) {
+                        CommitStatus.IMPORTED -> uploadedCount++
+                        CommitStatus.DUPLICATE -> duplicateCount++
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: DisallowedHostException) {
+                    throw e
+                } catch (e: TransportException) {
+                    if (e.httpStatus == 401 || e.errorCode == ErrorCode.UNAUTHORIZED) {
+                        throw e
+                    }
+                    failedCount++
+                    lastItemError = e
+                } catch (e: Exception) {
+                    failedCount++
+                    lastItemError = e
+                }
+            }
+
+            val completedAt = formatNowRfc3339()
+            val summary = SyncSummary(
+                targetId = targetId,
+                scannedCount = candidates.size,
+                uploadedCount = uploadedCount,
+                duplicateCount = duplicateCount,
+                failedCount = failedCount,
+                endpointUsed = baseUrl,
+                completedAt = completedAt,
+            )
+
+            if (failedCount > 0) {
+                val msg = lastItemError?.let(::safeErrorMessage) ?: "$failedCount item(s) failed"
+                targetRepository.updateTarget(targetId) {
+                    it.copy(
+                        lastSyncAt = completedAt,
+                        lastSyncedCount = uploadedCount,
+                        lastError = msg,
+                    )
+                }
+                setProgress(
+                    targetId = targetId,
+                    phase = SyncPhase.FAILED,
+                    currentIndex = uploadedCount + (toUpload.size - uploadedCount - failedCount),
+                    totalCount = toUpload.size,
+                    message = msg,
+                )
+                SyncResult.Failure(
+                    message = msg,
+                    cause = lastItemError,
+                    partialSummary = summary,
+                )
+            } else {
+                targetRepository.updateTarget(targetId) {
+                    it.copy(
+                        lastSyncAt = completedAt,
+                        lastSyncedCount = uploadedCount,
+                        lastError = null,
+                    )
+                }
+                setProgress(
+                    targetId = targetId,
+                    phase = SyncPhase.COMPLETED,
+                    currentIndex = toUpload.size,
+                    totalCount = toUpload.size,
+                    message = "Sync completed",
+                )
+                SyncResult.Success(summary)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val msg = safeErrorMessage(e)
+            recordTargetError(targetId, msg)
+            setProgress(targetId, SyncPhase.FAILED, message = msg)
+            SyncResult.Failure(msg, cause = e)
+        }
+    }
+
+    private suspend fun uploadSingleCandidate(
+        target: Target,
+        baseUrl: String,
+        token: String,
+        deviceName: String,
+        entry: HashedCandidate,
+        itemIndex: Int,
+        totalItems: Int,
+    ): CommitStatus {
+        val candidate = entry.candidate
+        val isSingleImageLike = candidate.mediaType == MediaType.PHOTO ||
+            candidate.mediaType == MediaType.MOTION_PHOTO
+
+        val motionResult = if (isSingleImageLike) {
+            motionPhotoProcessor.inspectAndMaybeStrip(candidate.primary, target.stripMotionPhotoVideo)
+        } else {
+            null
+        }
+
+        val effectiveMediaType: MediaType
+        val originalSha256: String
+        val payloadSha256: String
+        val strippedStatic: Boolean
+        val strippedBytes: ByteArray?
+
+        if (motionResult != null && motionResult.isMotionPhoto) {
+            effectiveMediaType = MediaType.MOTION_PHOTO
+            originalSha256 = motionResult.originalSha256 ?: entry.originalSha256
+            if (target.stripMotionPhotoVideo && motionResult.strippedBytes != null) {
+                strippedStatic = true
+                strippedBytes = motionResult.strippedBytes
+                payloadSha256 = motionResult.payloadSha256 ?: HashUtils.sha256Hex(strippedBytes)
+            } else {
+                strippedStatic = false
+                strippedBytes = null
+                payloadSha256 = originalSha256
+            }
+        } else {
+            effectiveMediaType = candidate.mediaType
+            originalSha256 = entry.originalSha256
+            payloadSha256 = entry.originalSha256
+            strippedStatic = false
+            strippedBytes = null
+        }
+
+        val companionRef = if (effectiveMediaType == MediaType.LIVE_PHOTO_PAIR) {
+            candidate.companion
+                ?: throw IllegalArgumentException(
+                    "live_photo_pair candidate '${candidate.primary.filename}' is missing companion video",
+                )
+        } else {
+            null
+        }
+        val companionOriginalSha256 = companionRef?.openInputStream()?.use { HashUtils.sha256Hex(it) }
+        val companionPayloadSha256 = companionOriginalSha256
+        val companionFilename = companionRef?.filename
+
+        val existingCheckpoint = checkpointStore.get(target.id, originalSha256)
+        val matchingCheckpoint = existingCheckpoint?.takeIf {
+            it.payloadSha256 == payloadSha256 &&
+                it.strippedStatic == strippedStatic &&
+                it.companionOriginalSha256 == companionOriginalSha256 &&
+                it.companionPayloadSha256 == companionPayloadSha256
+        }
+
+        val uploadId: String
+        var primaryReceivedBytes = 0L
+        var companionReceivedBytes = 0L
+
+        if (matchingCheckpoint != null) {
+            val status = try {
+                transport.getUploadStatus(baseUrl, token, matchingCheckpoint.uploadId)
+            } catch (e: TransportException) {
+                if (e.httpStatus == 404 || e.errorCode == ErrorCode.NOT_FOUND) {
+                    null
+                } else {
+                    throw e
+                }
+            }
+            if (status != null) {
+                uploadId = status.uploadId
+                primaryReceivedBytes = status.primaryReceivedBytes
+                companionReceivedBytes = status.companionReceivedBytes
+            } else {
+                uploadId = uuidProvider()
+                checkpointStore.save(
+                    target.id,
+                    UploadCheckpoint(
+                        uploadId = uploadId,
+                        originalSha256 = originalSha256,
+                        payloadSha256 = payloadSha256,
+                        companionOriginalSha256 = companionOriginalSha256,
+                        companionPayloadSha256 = companionPayloadSha256,
+                        strippedStatic = strippedStatic,
+                    ),
+                )
+            }
+        } else {
+            uploadId = uuidProvider()
+            checkpointStore.save(
+                target.id,
+                UploadCheckpoint(
+                    uploadId = uploadId,
+                    originalSha256 = originalSha256,
+                    payloadSha256 = payloadSha256,
+                    companionOriginalSha256 = companionOriginalSha256,
+                    companionPayloadSha256 = companionPayloadSha256,
+                    strippedStatic = strippedStatic,
+                ),
+            )
+        }
+
+        val primaryTotalBytes = strippedBytes?.size?.toLong() ?: candidate.primary.sizeBytes
+        val openPrimary: () -> InputStream = if (strippedBytes != null) {
+            { ByteArrayInputStream(strippedBytes) }
+        } else {
+            candidate.primary.openInputStream
+        }
+
+        uploadPartWithResume(
+            targetId = target.id,
+            baseUrl = baseUrl,
+            token = token,
+            uploadId = uploadId,
+            part = UploadPart.PRIMARY,
+            initialOffset = primaryReceivedBytes,
+            totalBytes = primaryTotalBytes,
+            filename = candidate.primary.filename,
+            itemIndex = itemIndex,
+            totalItems = totalItems,
+            openStream = openPrimary,
+        )
+
+        if (companionRef != null) {
+            uploadPartWithResume(
+                targetId = target.id,
+                baseUrl = baseUrl,
+                token = token,
+                uploadId = uploadId,
+                part = UploadPart.COMPANION,
+                initialOffset = companionReceivedBytes,
+                totalBytes = companionRef.sizeBytes,
+                filename = companionRef.filename,
+                itemIndex = itemIndex,
+                totalItems = totalItems,
+                openStream = companionRef.openInputStream,
+            )
+        }
+
+        val commitRequest = CommitRequest(
+            mediaType = effectiveMediaType,
+            filename = candidate.primary.filename,
+            originalSha256 = originalSha256,
+            payloadSha256 = payloadSha256,
+            companionFilename = companionFilename,
+            companionOriginalSha256 = companionOriginalSha256,
+            companionPayloadSha256 = companionPayloadSha256,
+            takenAt = candidate.takenAt,
+            gps = candidate.gps,
+            deviceName = deviceName,
+            strippedStatic = strippedStatic,
+        )
+
+        val commitResponse = try {
+            transport.commitUpload(baseUrl, token, uploadId, commitRequest)
+        } catch (e: TransportException) {
+            if (e.httpStatus == 422 || e.errorCode == ErrorCode.CHECKSUM_MISMATCH) {
+                // Drop stale checkpoint so the next sync retries from offset 0.
+                checkpointStore.remove(target.id, originalSha256)
+            }
+            throw e
+        }
+
+        checkpointStore.remove(target.id, originalSha256)
+        return commitResponse.status
+    }
+
+    private suspend fun uploadPartWithResume(
+        targetId: String,
+        baseUrl: String,
+        token: String,
+        uploadId: String,
+        part: UploadPart,
+        initialOffset: Long,
+        totalBytes: Long,
+        filename: String,
+        itemIndex: Int,
+        totalItems: Int,
+        openStream: () -> InputStream,
+    ) {
+        require(initialOffset >= 0L) { "initialOffset must be non-negative" }
+        val buffer = ByteArray(chunkSizeBytes)
+        var offset = initialOffset
+        var mismatchRetries = 0
+        var sentAnyChunk = false
+        var stream: InputStream? = openStream()
+        try {
+            if (offset > 0L) {
+                skipFully(stream!!, offset)
+            }
+            while (true) {
+                val read = readUpTo(stream!!, buffer, chunkSizeBytes)
+                if (read == 0) {
+                    if (offset == 0L && totalBytes == 0L && !sentAnyChunk) {
+                        transport.uploadChunk(
+                            baseUrl = baseUrl,
+                            token = token,
+                            uploadId = uploadId,
+                            part = part,
+                            offset = 0L,
+                            bytes = ByteArray(0),
+                            length = 0,
+                        )
+                    }
+                    break
+                }
+
+                try {
+                    val response = transport.uploadChunk(
+                        baseUrl = baseUrl,
+                        token = token,
+                        uploadId = uploadId,
+                        part = part,
+                        offset = offset,
+                        bytes = buffer,
+                        length = read,
+                    )
+                    sentAnyChunk = true
+                    val expectedOffset = offset + read.toLong()
+                    offset = response.receivedBytes
+                    if (offset != expectedOffset) {
+                        stream.close()
+                        stream = openStream()
+                        if (offset > 0L) {
+                            skipFully(stream, offset)
+                        }
+                    }
+                    setProgress(
+                        targetId = targetId,
+                        phase = SyncPhase.UPLOADING,
+                        currentIndex = itemIndex,
+                        totalCount = totalItems,
+                        currentFilename = filename,
+                        bytesSent = offset,
+                        bytesTotal = totalBytes,
+                    )
+                } catch (e: TransportException) {
+                    if (e.httpStatus != 409 || e.errorCode != ErrorCode.OFFSET_MISMATCH) {
+                        throw e
+                    }
+                    mismatchRetries++
+                    if (mismatchRetries > MAX_OFFSET_MISMATCH_RETRIES) {
+                        throw e
+                    }
+                    val serverOffset = e.receivedBytes ?: throw e
+                    if (serverOffset < 0L) {
+                        throw e
+                    }
+                    stream.close()
+                    stream = openStream()
+                    if (serverOffset > 0L) {
+                        skipFully(stream, serverOffset)
+                    }
+                    offset = serverOffset
+                    sentAnyChunk = serverOffset > 0L
+                }
+            }
+        } finally {
+            stream?.close()
+        }
+    }
+
+    private fun readUpTo(stream: InputStream, buffer: ByteArray, maxBytes: Int): Int {
+        var totalRead = 0
+        while (totalRead < maxBytes) {
+            val read = stream.read(buffer, totalRead, maxBytes - totalRead)
+            if (read <= 0) break
+            totalRead += read
+        }
+        return totalRead
+    }
+
+    private fun skipFully(stream: InputStream, bytesToSkip: Long) {
+        var remaining = bytesToSkip
+        val scratch = ByteArray(SKIP_SCRATCH_SIZE_BYTES)
+        while (remaining > 0L) {
+            val skipped = stream.skip(remaining)
+            if (skipped > 0L) {
+                remaining -= skipped
+            } else {
+                val toRead = minOf(remaining, scratch.size.toLong()).toInt()
+                val read = stream.read(scratch, 0, toRead)
+                if (read <= 0) {
+                    break
+                }
+                remaining -= read.toLong()
+            }
+        }
+    }
+
+    private fun mutexFor(targetId: String): Mutex {
+        return targetMutexes.computeIfAbsent(targetId) { Mutex() }
+    }
+
+    private suspend fun recordTargetError(targetId: String, message: String) {
+        targetRepository.updateTarget(targetId) { it.copy(lastError = message) }
+    }
+
+    private fun setProgress(
+        targetId: String,
+        phase: SyncPhase,
+        currentIndex: Int = 0,
+        totalCount: Int = 0,
+        currentFilename: String? = null,
+        bytesSent: Long = 0L,
+        bytesTotal: Long = 0L,
+        message: String? = null,
+    ) {
+        _progress.update { current ->
+            current + (
+                targetId to SyncProgress(
+                    targetId = targetId,
+                    phase = phase,
+                    currentIndex = currentIndex,
+                    totalCount = totalCount,
+                    currentFilename = currentFilename,
+                    bytesSent = bytesSent,
+                    bytesTotal = bytesTotal,
+                    message = message,
+                )
+            )
+        }
+    }
+
+    private fun formatNowRfc3339(): String {
+        return RFC3339_UTC_FORMATTER.format(clock().atOffset(ZoneOffset.UTC))
+    }
+
+    private fun safeErrorMessage(error: Throwable): String {
+        val message = error.message?.trim()
+        return if (!message.isNullOrEmpty()) {
+            message
+        } else {
+            error::class.java.simpleName ?: "Unknown error"
+        }
+    }
+
+    private data class HashedCandidate(
+        val candidate: MediaCandidate,
+        val originalSha256: String,
+    )
+
+    companion object {
+        const val DEFAULT_CHUNK_SIZE_BYTES = 2 * 1024 * 1024
+        const val MAX_OFFSET_MISMATCH_RETRIES = 5
+        private const val SKIP_SCRATCH_SIZE_BYTES = 16 * 1024
+        private const val DEFAULT_DEVICE_NAME = "Android"
+        private val RFC3339_UTC_FORMATTER: DateTimeFormatter = DateTimeFormatter.ISO_OFFSET_DATE_TIME
+    }
+}
