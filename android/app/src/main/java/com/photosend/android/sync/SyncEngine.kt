@@ -1,9 +1,11 @@
 package com.photosend.android.sync
 
 import com.photosend.android.media.MediaPairingEngine
+import com.photosend.android.model.ClientDeviceIdStore
 import com.photosend.android.model.DEFAULT_SELECTED_FOLDERS
 import com.photosend.android.model.DayOneChoice
 import com.photosend.android.model.EndpointResolver
+import com.photosend.android.model.InMemoryClientDeviceIdStore
 import com.photosend.android.model.InMemoryLocalBaselineStore
 import com.photosend.android.model.InMemoryMediaProbeCache
 import com.photosend.android.model.LocalBaselineEntry
@@ -41,17 +43,20 @@ import com.photosend.android.protocol.ReceiverTransport
 import com.photosend.android.protocol.TransportException
 import com.photosend.android.protocol.UploadPart
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
 import java.io.InputStream
 import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -75,6 +80,7 @@ class SyncEngine(
     private val uuidProvider: () -> String = { UUID.randomUUID().toString() },
     private val probeCache: MediaProbeCache = InMemoryMediaProbeCache(),
     private val localBaselineStore: LocalBaselineStore = InMemoryLocalBaselineStore(),
+    private val clientDeviceIdStore: ClientDeviceIdStore = InMemoryClientDeviceIdStore(uuidProvider),
 ) : SyncCoordinator {
 
     init {
@@ -84,21 +90,41 @@ class SyncEngine(
     private val _progress = MutableStateFlow<Map<String, SyncProgress>>(emptyMap())
     override val progress: StateFlow<Map<String, SyncProgress>> = _progress.asStateFlow()
 
+    private val pairMutex = Mutex()
     private val targetMutexes = ConcurrentHashMap<String, Mutex>()
 
-    override suspend fun pair(rawPayloadJson: String, deviceName: String): Result<Target> {
-        val targetId = uuidProvider()
+    override suspend fun pair(rawPayloadJson: String, deviceName: String): Result<Target> = pairMutex.withLock {
+        var targetId: String? = null
+        var matchedExisting = false
+        var previousToken: String? = null
         var tokenSaved = false
-        return try {
+
+        suspend fun rollbackToken() {
+            val savedTargetId = targetId ?: return
+            if (!tokenSaved) return
+            val tokenToRestore = previousToken
+            withContext(NonCancellable) {
+                runCatching {
+                    if (matchedExisting && tokenToRestore != null) {
+                        tokenStore.saveToken(savedTargetId, tokenToRestore)
+                    } else {
+                        tokenStore.deleteToken(savedTargetId)
+                    }
+                }
+            }
+        }
+
+        try {
             val payload = ProtocolValidator.parsePairingPayload(rawPayloadJson)
             val tailscaleHost = payload.tailscaleHost.trim().ifEmpty { null }
+            val clientDeviceId = clientDeviceIdStore.getOrCreateClientDeviceId()
             val probeTarget = Target(
-                id = targetId,
+                id = PAIR_PROBE_TARGET_ID,
                 name = payload.name,
                 lanHost = payload.lanHost,
                 tailscaleHost = tailscaleHost,
                 port = payload.port,
-                deviceId = uuidProvider(),
+                deviceId = clientDeviceId,
             )
             val baseUrl = endpointResolver.resolveReachableBaseUrl(probeTarget)
             val effectiveDeviceName = deviceName.trim()
@@ -108,37 +134,61 @@ class SyncEngine(
                 baseUrl = baseUrl,
                 request = PairRequest(
                     pairingToken = payload.pairingToken,
-                    deviceId = probeTarget.deviceId,
+                    deviceId = clientDeviceId,
                     deviceName = effectiveDeviceName,
                 ),
             )
-            tokenStore.saveToken(targetId, pairResponse.deviceToken)
+            val resolvedReceiverName = pairResponse.receiverName.ifBlank { payload.name }
+            val existingTargets = targetRepository.listTargets()
+            val matched = findMatchingTarget(
+                existingTargets = existingTargets,
+                payloadLanHost = payload.lanHost,
+                payloadTailscaleHost = tailscaleHost,
+                payloadPort = payload.port,
+                payloadName = payload.name,
+                resolvedReceiverName = resolvedReceiverName,
+            )
+            val resolvedTargetId = matched?.id ?: uuidProvider()
+            targetId = resolvedTargetId
+            matchedExisting = matched != null
+            if (matched != null) {
+                previousToken = tokenStore.getToken(resolvedTargetId)
+            }
+
+            tokenStore.saveToken(resolvedTargetId, pairResponse.deviceToken)
             tokenSaved = true
 
-            val target = Target(
-                id = targetId,
-                name = pairResponse.receiverName.ifBlank { payload.name },
-                lanHost = payload.lanHost,
-                tailscaleHost = tailscaleHost,
-                port = payload.port,
-                deviceId = pairResponse.deviceId,
-                dayOneModeCompleted = false,
-                selectedFolders = DEFAULT_SELECTED_FOLDERS,
-                stripMotionPhotoVideo = false,
-                skipRawDng = true,
-                backgroundSyncEnabled = false,
-            )
+            val target = if (matched != null) {
+                matched.copy(
+                    name = resolvedReceiverName,
+                    lanHost = payload.lanHost,
+                    tailscaleHost = tailscaleHost,
+                    port = payload.port,
+                    deviceId = pairResponse.deviceId,
+                    lastError = null,
+                )
+            } else {
+                Target(
+                    id = resolvedTargetId,
+                    name = resolvedReceiverName,
+                    lanHost = payload.lanHost,
+                    tailscaleHost = tailscaleHost,
+                    port = payload.port,
+                    deviceId = pairResponse.deviceId,
+                    dayOneModeCompleted = false,
+                    selectedFolders = DEFAULT_SELECTED_FOLDERS,
+                    stripMotionPhotoVideo = false,
+                    skipRawDng = true,
+                    backgroundSyncEnabled = false,
+                )
+            }
             targetRepository.upsertTarget(target)
             Result.success(target)
         } catch (e: CancellationException) {
-            if (tokenSaved) {
-                runCatching { tokenStore.deleteToken(targetId) }
-            }
+            rollbackToken()
             throw e
         } catch (e: Exception) {
-            if (tokenSaved) {
-                runCatching { tokenStore.deleteToken(targetId) }
-            }
+            rollbackToken()
             Result.failure(e)
         }
     }
@@ -975,6 +1025,43 @@ class SyncEngine(
         }
     }
 
+    private fun findMatchingTarget(
+        existingTargets: List<Target>,
+        payloadLanHost: String,
+        payloadTailscaleHost: String?,
+        payloadPort: Int,
+        payloadName: String,
+        resolvedReceiverName: String,
+    ): Target? {
+        val normPayloadLan = normalizeForMatch(payloadLanHost)
+        val normPayloadTs = normalizeForMatch(payloadTailscaleHost)
+        val normPayloadName = normalizeForMatch(payloadName)
+        val normResolvedName = normalizeForMatch(resolvedReceiverName)
+
+        fun hasSameHost(existing: Target): Boolean {
+            val normExistingLan = normalizeForMatch(existing.lanHost)
+            val normExistingTs = normalizeForMatch(existing.tailscaleHost)
+            val sameLan = normExistingLan != null && normExistingLan == normPayloadLan
+            val sameTs = normExistingTs != null && normPayloadTs != null && normExistingTs == normPayloadTs
+            return sameLan || sameTs
+        }
+
+        val byHostAndPort = existingTargets.firstOrNull { existing ->
+            hasSameHost(existing) && existing.port == payloadPort
+        }
+        if (byHostAndPort != null) return byHostAndPort
+
+        return existingTargets.firstOrNull { existing ->
+            if (!hasSameHost(existing)) return@firstOrNull false
+            val normExistingName = normalizeForMatch(existing.name) ?: return@firstOrNull false
+            normExistingName == normResolvedName || normExistingName == normPayloadName
+        }
+    }
+
+    private fun normalizeForMatch(value: String?): String? {
+        return value?.trim()?.takeIf { it.isNotEmpty() }?.lowercase(Locale.ROOT)
+    }
+
     private fun mutexFor(targetId: String): Mutex {
         return targetMutexes.computeIfAbsent(targetId) { Mutex() }
     }
@@ -1056,6 +1143,7 @@ class SyncEngine(
         const val MAX_OFFSET_MISMATCH_RETRIES = 5
         private const val SKIP_SCRATCH_SIZE_BYTES = 16 * 1024
         private const val DEFAULT_DEVICE_NAME = "Android"
+        private const val PAIR_PROBE_TARGET_ID = "pair-probe"
         private val RFC3339_UTC_FORMATTER: DateTimeFormatter = DateTimeFormatter.ISO_OFFSET_DATE_TIME
     }
 }

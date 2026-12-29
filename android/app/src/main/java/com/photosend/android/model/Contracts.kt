@@ -2,7 +2,10 @@ package com.photosend.android.model
 
 import com.photosend.android.protocol.GpsCoordinates
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -16,10 +19,40 @@ interface TokenStore {
 }
 
 /**
+ * Persistent installation-scoped client device identifier used during pairing.
+ */
+interface ClientDeviceIdStore {
+    suspend fun getOrCreateClientDeviceId(): String
+}
+
+/**
+ * Thread-safe in-memory [ClientDeviceIdStore] for tests and default fallback wiring.
+ */
+class InMemoryClientDeviceIdStore(
+    private val idProvider: () -> String = { UUID.randomUUID().toString() },
+) : ClientDeviceIdStore {
+    private val mutex = Mutex()
+
+    @Volatile
+    private var cachedId: String? = null
+
+    override suspend fun getOrCreateClientDeviceId(): String {
+        cachedId?.let { return it }
+        return mutex.withLock {
+            cachedId?.let { return@withLock it }
+            val generated = idProvider().trim().ifEmpty { UUID.randomUUID().toString() }
+            cachedId = generated
+            generated
+        }
+    }
+}
+
+/**
  * Persistent multi-target configuration store isolated per [Target.id].
  */
 interface TargetRepository {
     val targets: StateFlow<List<Target>>
+    suspend fun listTargets(): List<Target> = targets.value
     suspend fun getTarget(targetId: String): Target?
     suspend fun upsertTarget(target: Target)
     suspend fun updateTarget(targetId: String, transform: (Target) -> Target): Target?

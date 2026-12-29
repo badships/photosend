@@ -55,7 +55,8 @@ class DefaultAppContainer(
         probeCache = mediaProbeCache,
     )
 
-    override val targetRepository: TargetRepository = DataStoreTargetRepository(appContext)
+    private val targetRepositoryImpl = DataStoreTargetRepository(appContext)
+    override val targetRepository: TargetRepository = targetRepositoryImpl
 
     override val mediaScanner: MediaScanner = MediaStoreScanner(
         context = appContext,
@@ -77,6 +78,7 @@ class DefaultAppContainer(
         deviceNameProvider = { defaultDeviceName() },
         probeCache = mediaProbeCache,
         localBaselineStore = localBaselineStore,
+        clientDeviceIdStore = targetRepositoryImpl,
     )
 
     override val backgroundSyncScheduler: BackgroundSyncScheduler =

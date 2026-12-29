@@ -7,6 +7,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.photosend.android.model.ClientDeviceIdStore
 import com.photosend.android.model.Target
 import com.photosend.android.model.TargetRepository
 import kotlinx.coroutines.CoroutineScope
@@ -23,6 +24,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import java.io.IOException
+import java.util.UUID
 
 private val Context.targetsDataStore: DataStore<Preferences> by preferencesDataStore(
     name = "photosend_targets",
@@ -35,7 +37,8 @@ private val Context.targetsDataStore: DataStore<Preferences> by preferencesDataS
 class DataStoreTargetRepository(
     private val dataStore: DataStore<Preferences>,
     scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
-) : TargetRepository {
+    private val deviceIdProvider: () -> String = { UUID.randomUUID().toString() },
+) : TargetRepository, ClientDeviceIdStore {
 
     constructor(context: Context) : this(context.applicationContext.targetsDataStore)
 
@@ -65,10 +68,46 @@ class DataStoreTargetRepository(
         }
     }
 
+    override suspend fun getOrCreateClientDeviceId(): String {
+        return writeMutex.withLock {
+            var resolvedId = ""
+            dataStore.edit { prefs ->
+                val existing = prefs[CLIENT_DEVICE_ID_KEY]?.trim().orEmpty()
+                if (existing.isNotEmpty()) {
+                    resolvedId = existing
+                    return@edit
+                }
+                val legacyId = decodeTargets(prefs)
+                    .firstOrNull { it.deviceId.trim().isNotEmpty() }
+                    ?.deviceId
+                    ?.trim()
+                    .orEmpty()
+                val chosen = if (legacyId.isNotEmpty()) {
+                    legacyId
+                } else {
+                    deviceIdProvider().trim().ifEmpty { UUID.randomUUID().toString() }
+                }
+                prefs[CLIENT_DEVICE_ID_KEY] = chosen
+                resolvedId = chosen
+            }
+            resolvedId
+        }
+    }
+
+    override suspend fun listTargets(): List<Target> {
+        return writeMutex.withLock {
+            val current = readTargetsFromStore()
+            _targets.value = current
+            current
+        }
+    }
+
     override suspend fun getTarget(targetId: String): Target? {
-        val current = readTargetsFromStore()
-        _targets.value = current
-        return current.firstOrNull { it.id == targetId }
+        return writeMutex.withLock {
+            val current = readTargetsFromStore()
+            _targets.value = current
+            current.firstOrNull { it.id == targetId }
+        }
     }
 
     override suspend fun upsertTarget(target: Target) {
@@ -154,5 +193,6 @@ class DataStoreTargetRepository(
 
     companion object {
         private val TARGETS_KEY = stringPreferencesKey("targets_json")
+        private val CLIENT_DEVICE_ID_KEY = stringPreferencesKey("client_device_id")
     }
 }

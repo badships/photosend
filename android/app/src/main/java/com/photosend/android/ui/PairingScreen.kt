@@ -65,6 +65,7 @@ import com.google.zxing.NotFoundException
 import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.HybridBinarizer
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 private const val PAIRING_JSON_PLACEHOLDER = """{
   "v": 1,
@@ -91,7 +92,8 @@ fun PairingScreen(
     var hasCameraPermission by remember {
         mutableStateOf(PermissionsHelper.hasCameraPermission(context))
     }
-    var lastSubmittedQr by remember { mutableStateOf<String?>(null) }
+    val scanGate = remember { QrScanGate() }
+    val scanEnabled = !state.isSubmitting && state.pairedTargetId == null
 
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
@@ -131,7 +133,10 @@ fun PairingScreen(
                     selected = selectedTab == 0,
                     onClick = {
                         selectedTab = 0
-                        onClearError()
+                        if (scanEnabled) {
+                            scanGate.reset()
+                            onClearError()
+                        }
                     },
                     text = { Text("扫码配对") },
                     modifier = Modifier.semantics { contentDescription = "切换到扫码配对" },
@@ -140,7 +145,10 @@ fun PairingScreen(
                     selected = selectedTab == 1,
                     onClick = {
                         selectedTab = 1
-                        onClearError()
+                        if (scanEnabled) {
+                            scanGate.reset()
+                            onClearError()
+                        }
                     },
                     text = { Text("粘贴 JSON") },
                     modifier = Modifier.semantics { contentDescription = "切换到粘贴 JSON 配对" },
@@ -157,20 +165,20 @@ fun PairingScreen(
                 if (selectedTab == 0) {
                     QrScannerTab(
                         hasCameraPermission = hasCameraPermission,
-                        isSubmitting = state.isSubmitting,
+                        scanEnabled = scanEnabled,
+                        scanGate = scanGate,
                         hasError = state.errorMessage != null,
                         onRequestCameraPermission = {
                             cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
                         },
                         onSwitchToManual = { selectedTab = 1 },
                         onQrDecoded = { payload ->
-                            if (!state.isSubmitting && payload != lastSubmittedQr) {
-                                lastSubmittedQr = payload
+                            if (scanEnabled) {
                                 onSubmitJson(payload)
                             }
                         },
                         onRetryScan = {
-                            lastSubmittedQr = null
+                            scanGate.reset()
                             onClearError()
                         },
                     )
@@ -238,7 +246,8 @@ private fun RowWithProgress(text: String) {
 @Composable
 private fun QrScannerTab(
     hasCameraPermission: Boolean,
-    isSubmitting: Boolean,
+    scanEnabled: Boolean,
+    scanGate: QrScanGate,
     hasError: Boolean,
     onRequestCameraPermission: () -> Unit,
     onSwitchToManual: () -> Unit,
@@ -283,7 +292,8 @@ private fun QrScannerTab(
     )
 
     CameraQrPreview(
-        enabled = !isSubmitting,
+        enabled = scanEnabled,
+        scanGate = scanGate,
         onQrDecoded = onQrDecoded,
         modifier = Modifier
             .fillMaxWidth()
@@ -341,6 +351,7 @@ private fun PasteJsonTab(
 @Composable
 private fun CameraQrPreview(
     enabled: Boolean,
+    scanGate: QrScanGate,
     onQrDecoded: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -350,20 +361,20 @@ private fun CameraQrPreview(
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
     val previewView = remember { PreviewView(context) }
     val currentOnQrDecoded = remember { mutableStateOf(onQrDecoded) }
-    val currentEnabled = remember { mutableStateOf(enabled) }
+    val currentEnabled = remember { AtomicBoolean(enabled) }
 
     currentOnQrDecoded.value = onQrDecoded
-    currentEnabled.value = enabled
+    currentEnabled.set(enabled)
 
-    DisposableEffect(lifecycleOwner, previewView) {
+    DisposableEffect(lifecycleOwner, previewView, scanGate) {
         val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
         var boundProvider: ProcessCameraProvider? = null
         val analyzer = QrCodeAnalyzer { decoded ->
-            if (currentEnabled.value) {
-                mainExecutor.execute {
-                    if (currentEnabled.value) {
-                        currentOnQrDecoded.value(decoded)
-                    }
+            if (!currentEnabled.get()) return@QrCodeAnalyzer
+            val accepted = scanGate.tryAccept(decoded) ?: return@QrCodeAnalyzer
+            mainExecutor.execute {
+                if (currentEnabled.get()) {
+                    currentOnQrDecoded.value(accepted)
                 }
             }
         }
@@ -398,6 +409,7 @@ private fun CameraQrPreview(
         )
 
         onDispose {
+            currentEnabled.set(false)
             boundProvider?.unbindAll()
             analysisExecutor.shutdown()
         }
