@@ -4,12 +4,14 @@ import android.content.ContentResolver
 import android.content.ContentUris
 import android.content.Context
 import android.net.Uri
+import android.os.Build
 import android.provider.MediaStore
 import com.photosend.android.model.DEFAULT_SELECTED_FOLDERS
 import com.photosend.android.model.InMemoryMediaProbeCache
 import com.photosend.android.model.MediaCandidate
 import com.photosend.android.model.MediaFileRef
 import com.photosend.android.model.MediaFolderInfo
+import com.photosend.android.model.MediaIndexEntry
 import com.photosend.android.model.MediaProbeCache
 import com.photosend.android.model.MediaProbeCacheEntry
 import com.photosend.android.model.MediaScanner
@@ -42,10 +44,10 @@ class MediaStoreScanner(
     ),
 ) : MediaScanner {
 
-    override suspend fun scanCandidates(
+    override suspend fun scanIndex(
         selectedFolders: Set<String>,
         skipRawDng: Boolean,
-    ): List<MediaCandidate> = withContext(Dispatchers.IO) {
+    ): List<MediaIndexEntry> = withContext(Dispatchers.IO) {
         val allowedFolders = selectedFolders
             .map(MediaPairingEngine::normalizeRelativeFolder)
             .filter { it.isNotEmpty() }
@@ -55,16 +57,36 @@ class MediaStoreScanner(
         }
 
         val resolver = context.contentResolver
-        val records = mutableListOf<RawMediaRecord>()
-        records.addAll(queryImages(resolver, allowedFolders, skipRawDng))
-        records.addAll(queryVideos(resolver, allowedFolders))
+        val entries = mutableListOf<MediaIndexEntry>()
+        entries.addAll(queryImageIndex(resolver, allowedFolders, skipRawDng))
+        entries.addAll(queryVideoIndex(resolver, allowedFolders))
+        entries
+    }
 
-        pairingEngine.filterAndPair(
-            records = records,
-            selectedFolders = allowedFolders,
+    override suspend fun probeAndPair(
+        entries: List<MediaIndexEntry>,
+        selectedFolders: Set<String>,
+        skipRawDng: Boolean,
+    ): List<MediaCandidate> = withContext(Dispatchers.IO) {
+        probeAndPairEntries(
+            entries = entries,
+            selectedFolders = selectedFolders,
             skipRawDng = skipRawDng,
-            detectMotionPhotos = true,
+            exifMetadataReader = exifMetadataReader,
+            probeCache = probeCache,
+            pairingEngine = pairingEngine,
+            videoGpsReader = { fileRef ->
+                videoMetadataReader.readGps(context, Uri.parse(fileRef.uriString))
+            },
         )
+    }
+
+    override suspend fun scanCandidates(
+        selectedFolders: Set<String>,
+        skipRawDng: Boolean,
+    ): List<MediaCandidate> {
+        val index = scanIndex(selectedFolders, skipRawDng)
+        return probeAndPair(index, selectedFolders, skipRawDng)
     }
 
     override suspend fun listFolders(): List<MediaFolderInfo> = withContext(Dispatchers.IO) {
@@ -89,13 +111,13 @@ class MediaStoreScanner(
             )
     }
 
-    private fun queryImages(
+    private fun queryImageIndex(
         resolver: ContentResolver,
         allowedFolders: Set<String>,
         skipRawDng: Boolean,
-    ): List<RawMediaRecord> {
+    ): List<MediaIndexEntry> {
         val collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-        val projection = arrayOf(
+        val baseProjection = listOf(
             MediaStore.Images.Media._ID,
             MediaStore.Images.Media.DISPLAY_NAME,
             MediaStore.Images.Media.MIME_TYPE,
@@ -104,13 +126,15 @@ class MediaStoreScanner(
             MediaStore.Images.Media.DATE_TAKEN,
             MediaStore.Images.Media.DATE_ADDED,
             MediaStore.Images.Media.DATE_MODIFIED,
+            MediaStore.MediaColumns.IS_PENDING,
         )
-        val records = mutableListOf<RawMediaRecord>()
-        val cursor = try {
-            resolver.query(collection, projection, null, null, null)
-        } catch (_: SecurityException) {
-            null
-        } ?: return records
+        val entries = mutableListOf<MediaIndexEntry>()
+        val cursor = queryWithTrashedFallback(
+            baseProjection = baseProjection,
+            tryIncludeTrashed = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R,
+        ) { projection ->
+            resolver.query(collection, projection.toTypedArray(), null, null, null)
+        } ?: return entries
 
         cursor.use { c ->
             val idIdx = c.getColumnIndex(MediaStore.Images.Media._ID)
@@ -121,53 +145,43 @@ class MediaStoreScanner(
             val takenIdx = c.getColumnIndex(MediaStore.Images.Media.DATE_TAKEN)
             val addedIdx = c.getColumnIndex(MediaStore.Images.Media.DATE_ADDED)
             val modifiedIdx = c.getColumnIndex(MediaStore.Images.Media.DATE_MODIFIED)
+            val pendingIdx = c.getColumnIndex(MediaStore.MediaColumns.IS_PENDING)
+            val trashedIdx = c.getColumnIndex(COLUMN_IS_TRASHED)
 
             while (c.moveToNext()) {
                 val id = if (idIdx >= 0) c.getLong(idIdx) else continue
-                val filename = if (nameIdx >= 0) c.getString(nameIdx)?.trim() else null
-                if (filename.isNullOrEmpty()) continue
-
-                val rawFolder = if (folderIdx >= 0) c.getString(folderIdx).orEmpty() else ""
-                val normalizedFolder = MediaPairingEngine.normalizeRelativeFolder(rawFolder)
-                if (normalizedFolder !in allowedFolders) continue
-
-                if (skipRawDng && MediaPairingEngine.extensionOf(filename) == "dng") continue
-
-                val mimeType = if (mimeIdx >= 0) c.getString(mimeIdx) ?: "image/*" else "image/*"
-                val sizeBytes = if (sizeIdx >= 0) c.getLong(sizeIdx).coerceAtLeast(0L) else 0L
-                val dateModifiedSec = if (modifiedIdx >= 0 && !c.isNull(modifiedIdx)) {
-                    c.getLong(modifiedIdx).coerceAtLeast(0L)
-                } else {
-                    0L
-                }
-                val fallbackTimestampMs = resolveFallbackTimestampMs(
+                val row = RawCursorMediaRow(
+                    id = id,
+                    displayName = if (nameIdx >= 0 && !c.isNull(nameIdx)) c.getString(nameIdx) else null,
+                    mimeType = if (mimeIdx >= 0 && !c.isNull(mimeIdx)) c.getString(mimeIdx) else null,
+                    sizeBytes = if (sizeIdx >= 0 && !c.isNull(sizeIdx)) c.getLong(sizeIdx) else 0L,
+                    relativePath = if (folderIdx >= 0 && !c.isNull(folderIdx)) c.getString(folderIdx) else null,
                     dateTakenMs = if (takenIdx >= 0 && !c.isNull(takenIdx)) c.getLong(takenIdx) else 0L,
-                    dateModifiedSec = dateModifiedSec,
                     dateAddedSec = if (addedIdx >= 0 && !c.isNull(addedIdx)) c.getLong(addedIdx) else 0L,
+                    dateModifiedSec = if (modifiedIdx >= 0 && !c.isNull(modifiedIdx)) c.getLong(modifiedIdx) else 0L,
+                    isPending = if (pendingIdx >= 0 && !c.isNull(pendingIdx)) c.getInt(pendingIdx) else 0,
+                    isTrashed = if (trashedIdx >= 0 && !c.isNull(trashedIdx)) c.getInt(trashedIdx) else 0,
                 )
-
                 val contentUri = ContentUris.withAppendedId(collection, id)
-                val fileRef = MediaFileRef(
-                    filename = filename,
-                    mimeType = mimeType,
-                    sizeBytes = sizeBytes,
-                    relativeFolder = normalizedFolder,
+                buildIndexEntry(
+                    row = row,
+                    isVideo = false,
+                    allowedFolders = allowedFolders,
+                    skipRawDng = skipRawDng,
                     uriString = contentUri.toString(),
                     openInputStream = { openOriginalOrFallback(resolver, contentUri) },
-                    dateModifiedSeconds = dateModifiedSec,
-                )
-                records.add(probeImageRecord(fileRef, fallbackTimestampMs = fallbackTimestampMs))
+                )?.let(entries::add)
             }
         }
-        return records
+        return entries
     }
 
-    private fun queryVideos(
+    private fun queryVideoIndex(
         resolver: ContentResolver,
         allowedFolders: Set<String>,
-    ): List<RawMediaRecord> {
+    ): List<MediaIndexEntry> {
         val collection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-        val projection = arrayOf(
+        val baseProjection = listOf(
             MediaStore.Video.Media._ID,
             MediaStore.Video.Media.DISPLAY_NAME,
             MediaStore.Video.Media.MIME_TYPE,
@@ -177,13 +191,15 @@ class MediaStoreScanner(
             MediaStore.Video.Media.DATE_ADDED,
             MediaStore.Video.Media.DATE_MODIFIED,
             MediaStore.Video.Media.DURATION,
+            MediaStore.MediaColumns.IS_PENDING,
         )
-        val records = mutableListOf<RawMediaRecord>()
-        val cursor = try {
-            resolver.query(collection, projection, null, null, null)
-        } catch (_: SecurityException) {
-            null
-        } ?: return records
+        val entries = mutableListOf<MediaIndexEntry>()
+        val cursor = queryWithTrashedFallback(
+            baseProjection = baseProjection,
+            tryIncludeTrashed = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R,
+        ) { projection ->
+            resolver.query(collection, projection.toTypedArray(), null, null, null)
+        } ?: return entries
 
         cursor.use { c ->
             val idIdx = c.getColumnIndex(MediaStore.Video.Media._ID)
@@ -195,88 +211,36 @@ class MediaStoreScanner(
             val addedIdx = c.getColumnIndex(MediaStore.Video.Media.DATE_ADDED)
             val modifiedIdx = c.getColumnIndex(MediaStore.Video.Media.DATE_MODIFIED)
             val durationIdx = c.getColumnIndex(MediaStore.Video.Media.DURATION)
+            val pendingIdx = c.getColumnIndex(MediaStore.MediaColumns.IS_PENDING)
+            val trashedIdx = c.getColumnIndex(COLUMN_IS_TRASHED)
 
             while (c.moveToNext()) {
                 val id = if (idIdx >= 0) c.getLong(idIdx) else continue
-                val filename = if (nameIdx >= 0) c.getString(nameIdx)?.trim() else null
-                if (filename.isNullOrEmpty()) continue
-
-                val rawFolder = if (folderIdx >= 0) c.getString(folderIdx).orEmpty() else ""
-                val normalizedFolder = MediaPairingEngine.normalizeRelativeFolder(rawFolder)
-                if (normalizedFolder !in allowedFolders) continue
-
-                val mimeType = if (mimeIdx >= 0) c.getString(mimeIdx) ?: "video/*" else "video/*"
-                val sizeBytes = if (sizeIdx >= 0) c.getLong(sizeIdx).coerceAtLeast(0L) else 0L
-                val durationMs = if (durationIdx >= 0 && !c.isNull(durationIdx)) {
-                    c.getLong(durationIdx).coerceAtLeast(0L)
-                } else {
-                    0L
-                }
-                val dateModifiedSec = if (modifiedIdx >= 0 && !c.isNull(modifiedIdx)) {
-                    c.getLong(modifiedIdx).coerceAtLeast(0L)
-                } else {
-                    0L
-                }
-                val fallbackTimestampMs = resolveFallbackTimestampMs(
+                val row = RawCursorMediaRow(
+                    id = id,
+                    displayName = if (nameIdx >= 0 && !c.isNull(nameIdx)) c.getString(nameIdx) else null,
+                    mimeType = if (mimeIdx >= 0 && !c.isNull(mimeIdx)) c.getString(mimeIdx) else null,
+                    sizeBytes = if (sizeIdx >= 0 && !c.isNull(sizeIdx)) c.getLong(sizeIdx) else 0L,
+                    relativePath = if (folderIdx >= 0 && !c.isNull(folderIdx)) c.getString(folderIdx) else null,
                     dateTakenMs = if (takenIdx >= 0 && !c.isNull(takenIdx)) c.getLong(takenIdx) else 0L,
-                    dateModifiedSec = dateModifiedSec,
                     dateAddedSec = if (addedIdx >= 0 && !c.isNull(addedIdx)) c.getLong(addedIdx) else 0L,
+                    dateModifiedSec = if (modifiedIdx >= 0 && !c.isNull(modifiedIdx)) c.getLong(modifiedIdx) else 0L,
+                    durationMs = if (durationIdx >= 0 && !c.isNull(durationIdx)) c.getLong(durationIdx) else 0L,
+                    isPending = if (pendingIdx >= 0 && !c.isNull(pendingIdx)) c.getInt(pendingIdx) else 0,
+                    isTrashed = if (trashedIdx >= 0 && !c.isNull(trashedIdx)) c.getInt(trashedIdx) else 0,
                 )
-
                 val contentUri = ContentUris.withAppendedId(collection, id)
-                val fileRef = MediaFileRef(
-                    filename = filename,
-                    mimeType = mimeType,
-                    sizeBytes = sizeBytes,
-                    relativeFolder = normalizedFolder,
+                buildIndexEntry(
+                    row = row,
+                    isVideo = true,
+                    allowedFolders = allowedFolders,
+                    skipRawDng = false,
                     uriString = contentUri.toString(),
                     openInputStream = { openOriginalOrFallback(resolver, contentUri) },
-                    dateModifiedSeconds = dateModifiedSec,
-                )
-                val cached = probeCache.get(
-                    uriString = fileRef.uriString,
-                    sizeBytes = fileRef.sizeBytes,
-                    dateModifiedSeconds = fileRef.dateModifiedSeconds,
-                )
-                val takenAt: String
-                val gps: GpsCoordinates?
-                if (cached != null && cached.metadataProbed && cached.takenAt != null) {
-                    takenAt = cached.takenAt
-                    gps = cached.gps
-                } else {
-                    takenAt = exifMetadataReader.formatTakenAtFromEpochMs(fallbackTimestampMs)
-                    gps = videoMetadataReader.readGps(context, contentUri)
-                    probeCache.update(
-                        uriString = fileRef.uriString,
-                        sizeBytes = fileRef.sizeBytes,
-                        dateModifiedSeconds = fileRef.dateModifiedSeconds,
-                    ) { existing ->
-                        val base = existing ?: MediaProbeCacheEntry(
-                            sizeBytes = fileRef.sizeBytes,
-                            dateModifiedSeconds = fileRef.dateModifiedSeconds,
-                        )
-                        base.copy(
-                            isMotionPhoto = false,
-                            takenAt = takenAt,
-                            gps = gps,
-                            metadataProbed = true,
-                        )
-                    }
-                }
-
-                records.add(
-                    RawMediaRecord(
-                        file = fileRef,
-                        isVideo = true,
-                        durationMs = durationMs,
-                        takenAt = takenAt,
-                        gps = gps,
-                        isMotionPhoto = false,
-                    ),
-                )
+                )?.let(entries::add)
             }
         }
-        return records
+        return entries
     }
 
     private fun collectFolderCounts(
@@ -284,24 +248,37 @@ class MediaStoreScanner(
         collection: Uri,
         counts: MutableMap<String, Int>,
     ) {
-        val projection = arrayOf(
+        val baseProjection = listOf(
             MediaStore.MediaColumns._ID,
             MediaStore.MediaColumns.RELATIVE_PATH,
+            MediaStore.MediaColumns.SIZE,
+            MediaStore.MediaColumns.IS_PENDING,
         )
-        val cursor = try {
-            resolver.query(collection, projection, null, null, null)
-        } catch (_: SecurityException) {
-            null
+        val cursor = queryWithTrashedFallback(
+            baseProjection = baseProjection,
+            tryIncludeTrashed = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R,
+        ) { projection ->
+            resolver.query(collection, projection.toTypedArray(), null, null, null)
         } ?: return
 
         cursor.use { c ->
             val folderIdx = c.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
+            val sizeIdx = c.getColumnIndex(MediaStore.MediaColumns.SIZE)
+            val pendingIdx = c.getColumnIndex(MediaStore.MediaColumns.IS_PENDING)
+            val trashedIdx = c.getColumnIndex(COLUMN_IS_TRASHED)
             if (folderIdx < 0) return
             while (c.moveToNext()) {
-                val rawFolder = c.getString(folderIdx).orEmpty()
-                val normalized = MediaPairingEngine.normalizeRelativeFolder(rawFolder)
-                if (normalized.isEmpty()) continue
-                counts[normalized] = (counts[normalized] ?: 0) + 1
+                val rawFolder = if (!c.isNull(folderIdx)) c.getString(folderIdx) else null
+                val sizeBytes = if (sizeIdx >= 0 && !c.isNull(sizeIdx)) c.getLong(sizeIdx) else 0L
+                val isPending = if (pendingIdx >= 0 && !c.isNull(pendingIdx)) c.getInt(pendingIdx) else 0
+                val isTrashed = if (trashedIdx >= 0 && !c.isNull(trashedIdx)) c.getInt(trashedIdx) else 0
+                accumulateFolderCount(
+                    counts = counts,
+                    relativePath = rawFolder,
+                    sizeBytes = sizeBytes,
+                    isPending = isPending,
+                    isTrashed = isTrashed,
+                )
             }
         }
     }
@@ -315,19 +292,6 @@ class MediaStoreScanner(
         exifMetadataReader = exifMetadataReader,
         probeCache = probeCache,
     )
-
-    private fun resolveFallbackTimestampMs(
-        dateTakenMs: Long,
-        dateModifiedSec: Long,
-        dateAddedSec: Long,
-    ): Long? {
-        return when {
-            dateTakenMs > 0L -> dateTakenMs
-            dateModifiedSec > 0L -> dateModifiedSec * 1000L
-            dateAddedSec > 0L -> dateAddedSec * 1000L
-            else -> null
-        }
-    }
 
     internal class SinglePassProbeInputStream(
         private val delegate: InputStream,
@@ -449,7 +413,232 @@ class MediaStoreScanner(
         override fun close() = Unit
     }
 
+    internal data class RawCursorMediaRow(
+        val id: Long,
+        val displayName: String?,
+        val mimeType: String?,
+        val sizeBytes: Long,
+        val relativePath: String?,
+        val dateTakenMs: Long = 0L,
+        val dateAddedSec: Long = 0L,
+        val dateModifiedSec: Long = 0L,
+        val durationMs: Long = 0L,
+        val isPending: Int = 0,
+        val isTrashed: Int = 0,
+    )
+
     companion object {
+        internal const val COLUMN_IS_TRASHED = "is_trashed"
+
+        internal fun isEligibleMediaRow(
+            sizeBytes: Long,
+            isPending: Int,
+            isTrashed: Int,
+        ): Boolean = sizeBytes > 0L && isPending == 0 && isTrashed == 0
+
+        internal fun <T> queryWithTrashedFallback(
+            baseProjection: List<String>,
+            trashedColumn: String = COLUMN_IS_TRASHED,
+            tryIncludeTrashed: Boolean,
+            executeQuery: (List<String>) -> T?,
+        ): T? {
+            if (tryIncludeTrashed) {
+                try {
+                    return executeQuery(baseProjection + trashedColumn)
+                } catch (_: IllegalArgumentException) {
+                    // Provider does not support IS_TRASHED; fall back without it.
+                } catch (_: SecurityException) {
+                    return null
+                }
+            }
+            return try {
+                executeQuery(baseProjection)
+            } catch (_: SecurityException) {
+                null
+            } catch (_: IllegalArgumentException) {
+                null
+            }
+        }
+
+        internal fun resolveFallbackTimestampMs(
+            dateTakenMs: Long,
+            dateModifiedSec: Long,
+            dateAddedSec: Long,
+        ): Long? {
+            return when {
+                dateTakenMs > 0L -> dateTakenMs
+                dateModifiedSec > 0L -> dateModifiedSec * 1000L
+                dateAddedSec > 0L -> dateAddedSec * 1000L
+                else -> null
+            }
+        }
+
+        internal fun buildIndexEntry(
+            row: RawCursorMediaRow,
+            isVideo: Boolean,
+            allowedFolders: Set<String>,
+            skipRawDng: Boolean,
+            uriString: String,
+            openInputStream: () -> InputStream,
+        ): MediaIndexEntry? {
+            if (!isEligibleMediaRow(row.sizeBytes, row.isPending, row.isTrashed)) return null
+            val filename = row.displayName?.trim()
+            if (filename.isNullOrEmpty()) return null
+
+            val normalizedFolder = MediaPairingEngine.normalizeRelativeFolder(row.relativePath.orEmpty())
+            if (normalizedFolder !in allowedFolders) return null
+
+            if (!isVideo && skipRawDng && MediaPairingEngine.extensionOf(filename) == "dng") return null
+
+            val fallbackMime = if (isVideo) "video/*" else "image/*"
+            val mimeType = row.mimeType?.takeIf { it.isNotBlank() } ?: fallbackMime
+            val dateModifiedSec = row.dateModifiedSec.coerceAtLeast(0L)
+            val durationMs = if (isVideo) row.durationMs.coerceAtLeast(0L) else 0L
+            val fallbackTimestampMs = resolveFallbackTimestampMs(
+                dateTakenMs = row.dateTakenMs.coerceAtLeast(0L),
+                dateModifiedSec = dateModifiedSec,
+                dateAddedSec = row.dateAddedSec.coerceAtLeast(0L),
+            )
+
+            val fileRef = MediaFileRef(
+                filename = filename,
+                mimeType = mimeType,
+                sizeBytes = row.sizeBytes,
+                relativeFolder = normalizedFolder,
+                uriString = uriString,
+                openInputStream = openInputStream,
+                dateModifiedSeconds = dateModifiedSec,
+            )
+            return MediaIndexEntry(
+                file = fileRef,
+                isVideo = isVideo,
+                durationMs = durationMs,
+                fallbackTimestampMs = fallbackTimestampMs,
+            )
+        }
+
+        internal fun accumulateFolderCount(
+            counts: MutableMap<String, Int>,
+            relativePath: String?,
+            sizeBytes: Long,
+            isPending: Int,
+            isTrashed: Int,
+        ) {
+            if (!isEligibleMediaRow(sizeBytes, isPending, isTrashed)) return
+            val normalized = MediaPairingEngine.normalizeRelativeFolder(relativePath.orEmpty())
+            if (normalized.isEmpty()) return
+            counts[normalized] = (counts[normalized] ?: 0) + 1
+        }
+
+        internal fun probeAndPairEntries(
+            entries: List<MediaIndexEntry>,
+            selectedFolders: Set<String>,
+            skipRawDng: Boolean,
+            exifMetadataReader: ExifMetadataReader,
+            probeCache: MediaProbeCache,
+            pairingEngine: MediaPairingEngine,
+            videoGpsReader: (MediaFileRef) -> GpsCoordinates?,
+        ): List<MediaCandidate> {
+            val allowedFolders = selectedFolders
+                .map(MediaPairingEngine::normalizeRelativeFolder)
+                .filter { it.isNotEmpty() }
+                .toSet()
+            if (allowedFolders.isEmpty() || entries.isEmpty()) {
+                return emptyList()
+            }
+
+            val records = ArrayList<RawMediaRecord>(entries.size)
+            for (entry in entries) {
+                val normalizedFolder = MediaPairingEngine.normalizeRelativeFolder(entry.relativeFolder)
+                if (normalizedFolder !in allowedFolders) continue
+                if (!entry.isVideo && skipRawDng && MediaPairingEngine.extensionOf(entry.filename) == "dng") {
+                    continue
+                }
+                val normalizedFile = if (entry.file.relativeFolder == normalizedFolder) {
+                    entry.file
+                } else {
+                    entry.file.copy(relativeFolder = normalizedFolder)
+                }
+                if (entry.isVideo) {
+                    records.add(
+                        probeVideoRecord(
+                            fileRef = normalizedFile,
+                            durationMs = entry.durationMs,
+                            fallbackTimestampMs = entry.fallbackTimestampMs,
+                            exifMetadataReader = exifMetadataReader,
+                            probeCache = probeCache,
+                            videoGpsReader = videoGpsReader,
+                        ),
+                    )
+                } else {
+                    records.add(
+                        probeImageRecord(
+                            fileRef = normalizedFile,
+                            fallbackTimestampMs = entry.fallbackTimestampMs,
+                            exifMetadataReader = exifMetadataReader,
+                            probeCache = probeCache,
+                        ),
+                    )
+                }
+            }
+
+            return pairingEngine.filterAndPair(
+                records = records,
+                selectedFolders = allowedFolders,
+                skipRawDng = skipRawDng,
+                detectMotionPhotos = true,
+            )
+        }
+
+        internal fun probeVideoRecord(
+            fileRef: MediaFileRef,
+            durationMs: Long,
+            fallbackTimestampMs: Long?,
+            exifMetadataReader: ExifMetadataReader,
+            probeCache: MediaProbeCache,
+            videoGpsReader: (MediaFileRef) -> GpsCoordinates?,
+        ): RawMediaRecord {
+            val cached = probeCache.get(
+                uriString = fileRef.uriString,
+                sizeBytes = fileRef.sizeBytes,
+                dateModifiedSeconds = fileRef.dateModifiedSeconds,
+            )
+            val takenAt: String
+            val gps: GpsCoordinates?
+            if (cached != null && cached.metadataProbed && cached.takenAt != null) {
+                takenAt = cached.takenAt
+                gps = cached.gps
+            } else {
+                takenAt = exifMetadataReader.formatTakenAtFromEpochMs(fallbackTimestampMs)
+                gps = videoGpsReader(fileRef)
+                probeCache.update(
+                    uriString = fileRef.uriString,
+                    sizeBytes = fileRef.sizeBytes,
+                    dateModifiedSeconds = fileRef.dateModifiedSeconds,
+                ) { existing ->
+                    val base = existing ?: MediaProbeCacheEntry(
+                        sizeBytes = fileRef.sizeBytes,
+                        dateModifiedSeconds = fileRef.dateModifiedSeconds,
+                    )
+                    base.copy(
+                        isMotionPhoto = false,
+                        takenAt = takenAt,
+                        gps = gps,
+                        metadataProbed = true,
+                    )
+                }
+            }
+
+            return RawMediaRecord(
+                file = fileRef,
+                isVideo = true,
+                durationMs = durationMs,
+                takenAt = takenAt,
+                gps = gps,
+                isMotionPhoto = false,
+            )
+        }
+
         internal fun probeImageRecord(
             fileRef: MediaFileRef,
             fallbackTimestampMs: Long?,

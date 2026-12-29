@@ -19,6 +19,8 @@ data class Target(
     val port: Int,
     val deviceId: String,
     val dayOneModeCompleted: Boolean = false,
+    val usesLocalBaseline: Boolean = false,
+    val baselineEntryCount: Int = 0,
     val selectedFolders: Set<String> = DEFAULT_SELECTED_FOLDERS,
     val stripMotionPhotoVideo: Boolean = false,
     val skipRawDng: Boolean = true,
@@ -52,6 +54,34 @@ data class MediaFileRef(
     val uriString: String,
     val openInputStream: () -> InputStream,
     val dateModifiedSeconds: Long = 0L,
+)
+
+/**
+ * Lightweight physical media index row collected during Stage 1 without opening file streams.
+ */
+data class MediaIndexEntry(
+    val file: MediaFileRef,
+    val isVideo: Boolean,
+    val durationMs: Long = 0L,
+    val fallbackTimestampMs: Long? = null,
+) {
+    val filename: String get() = file.filename
+    val relativeFolder: String get() = file.relativeFolder
+    val mimeType: String get() = file.mimeType
+    val sizeBytes: Long get() = file.sizeBytes
+    val dateModifiedSeconds: Long get() = file.dateModifiedSeconds
+}
+
+/**
+ * Physical file snapshot record persisted per target for zero-read Day-1 and incremental pruning.
+ */
+@Serializable
+data class LocalBaselineEntry(
+    val relativeFolder: String,
+    val displayName: String,
+    val uriString: String,
+    val sizeBytes: Long,
+    val dateModifiedSeconds: Long,
 )
 
 /**

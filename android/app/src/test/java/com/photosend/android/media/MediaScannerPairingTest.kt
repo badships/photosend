@@ -2,7 +2,9 @@ package com.photosend.android.media
 
 import com.photosend.android.model.DEFAULT_SELECTED_FOLDERS
 import com.photosend.android.model.InMemoryMediaProbeCache
+import com.photosend.android.model.LocalBaselineEntry
 import com.photosend.android.model.MediaFileRef
+import com.photosend.android.model.MediaIndexEntry
 import com.photosend.android.model.MediaProbeCacheEntry
 import com.photosend.android.model.MotionPhotoProcessor
 import com.photosend.android.model.MotionPhotoResult
@@ -521,6 +523,330 @@ class MediaScannerPairingTest {
         assertEquals(MediaType.MOTION_PHOTO, secondMissResult.single().mediaType)
         assertEquals(1, processorCalls.get())
     }
+
+    @Test
+    fun stage1FiltersPendingTrashedAndNonPositiveSizeAndFallsBackWhenTrashedColumnMissing() {
+        val allowed = setOf("DCIM/Camera")
+        val rows = listOf(
+            MediaStoreScanner.RawCursorMediaRow(
+                id = 1L,
+                displayName = "OK.jpg",
+                mimeType = "image/jpeg",
+                sizeBytes = 100L,
+                relativePath = "DCIM/Camera/",
+                dateModifiedSec = 1_700_000_001L,
+                isPending = 0,
+                isTrashed = 0,
+            ),
+            MediaStoreScanner.RawCursorMediaRow(
+                id = 2L,
+                displayName = "PENDING.jpg",
+                mimeType = "image/jpeg",
+                sizeBytes = 100L,
+                relativePath = "DCIM/Camera/",
+                isPending = 1,
+                isTrashed = 0,
+            ),
+            MediaStoreScanner.RawCursorMediaRow(
+                id = 3L,
+                displayName = "TRASHED.jpg",
+                mimeType = "image/jpeg",
+                sizeBytes = 100L,
+                relativePath = "DCIM/Camera/",
+                isPending = 0,
+                isTrashed = 1,
+            ),
+            MediaStoreScanner.RawCursorMediaRow(
+                id = 4L,
+                displayName = "ZERO.jpg",
+                mimeType = "image/jpeg",
+                sizeBytes = 0L,
+                relativePath = "DCIM/Camera/",
+                isPending = 0,
+                isTrashed = 0,
+            ),
+            MediaStoreScanner.RawCursorMediaRow(
+                id = 5L,
+                displayName = "NEG.jpg",
+                mimeType = "image/jpeg",
+                sizeBytes = -5L,
+                relativePath = "DCIM/Camera/",
+                isPending = 0,
+                isTrashed = 0,
+            ),
+            MediaStoreScanner.RawCursorMediaRow(
+                id = 6L,
+                displayName = "RAW.dng",
+                mimeType = "image/x-adobe-dng",
+                sizeBytes = 500L,
+                relativePath = "DCIM/Camera/",
+                isPending = 0,
+                isTrashed = 0,
+            ),
+        )
+
+        val opens = AtomicInteger(0)
+        val builtWithDng = rows.mapNotNull { row ->
+            MediaStoreScanner.buildIndexEntry(
+                row = row,
+                isVideo = false,
+                allowedFolders = allowed,
+                skipRawDng = false,
+                uriString = "content://media/${row.id}",
+                openInputStream = {
+                    opens.incrementAndGet()
+                    ByteArrayInputStream(byteArrayOf(1))
+                },
+            )
+        }
+        assertEquals(listOf("OK.jpg", "RAW.dng"), builtWithDng.map { it.filename })
+        assertEquals(0, opens.get())
+
+        val builtSkippingDng = rows.mapNotNull { row ->
+            MediaStoreScanner.buildIndexEntry(
+                row = row,
+                isVideo = false,
+                allowedFolders = allowed,
+                skipRawDng = true,
+                uriString = "content://media/${row.id}",
+                openInputStream = { ByteArrayInputStream(byteArrayOf(1)) },
+            )
+        }
+        assertEquals(listOf("OK.jpg"), builtSkippingDng.map { it.filename })
+
+        val folderCounts = LinkedHashMap<String, Int>()
+        rows.forEach { row ->
+            MediaStoreScanner.accumulateFolderCount(
+                counts = folderCounts,
+                relativePath = row.relativePath,
+                sizeBytes = row.sizeBytes,
+                isPending = row.isPending,
+                isTrashed = row.isTrashed,
+            )
+        }
+        assertEquals(mapOf("DCIM/Camera" to 2), folderCounts)
+
+        // Fallback when provider rejects IS_TRASHED column with IllegalArgumentException.
+        val queriesSeen = mutableListOf<List<String>>()
+        val fallbackResult = MediaStoreScanner.queryWithTrashedFallback(
+            baseProjection = listOf("_id", "relative_path", "size", "is_pending"),
+            tryIncludeTrashed = true,
+        ) { projection ->
+            queriesSeen.add(projection)
+            if (MediaStoreScanner.COLUMN_IS_TRASHED in projection) {
+                throw IllegalArgumentException("Invalid column is_trashed")
+            }
+            "ok-fallback"
+        }
+        assertEquals("ok-fallback", fallbackResult)
+        assertEquals(2, queriesSeen.size)
+        assertTrue(MediaStoreScanner.COLUMN_IS_TRASHED in queriesSeen[0])
+        assertFalse(MediaStoreScanner.COLUMN_IS_TRASHED in queriesSeen[1])
+
+        // API 29 mode skips IS_TRASHED column entirely on first query.
+        val api29Queries = mutableListOf<List<String>>()
+        val api29Result = MediaStoreScanner.queryWithTrashedFallback(
+            baseProjection = listOf("_id", "relative_path", "size", "is_pending"),
+            tryIncludeTrashed = false,
+        ) { projection ->
+            api29Queries.add(projection)
+            "ok-api29"
+        }
+        assertEquals("ok-api29", api29Result)
+        assertEquals(1, api29Queries.size)
+        assertFalse(MediaStoreScanner.COLUMN_IS_TRASHED in api29Queries[0])
+    }
+
+    @Test
+    fun stage2ProbeAndPairEntries_onlyProbesPassedEntriesAndPairsLivePhotos() {
+        val cache = InMemoryMediaProbeCache()
+        val imgBytes = MotionPhotoParserTest.buildSyntheticJpeg(xmpXml = null)
+        val imgOpens = AtomicInteger(0)
+        val videoGpsReads = AtomicInteger(0)
+
+        val entries = listOf(
+            MediaIndexEntry(
+                file = MediaFileRef(
+                    filename = "LIVE_1.heic",
+                    mimeType = "image/heic",
+                    sizeBytes = imgBytes.size.toLong(),
+                    relativeFolder = "DCIM/Camera/",
+                    uriString = "content://stage2/1",
+                    openInputStream = { countingByteStream(imgBytes, imgOpens) },
+                    dateModifiedSeconds = 1_700_000_000L,
+                ),
+                isVideo = false,
+                fallbackTimestampMs = 1_767_337_445_000L,
+            ),
+            MediaIndexEntry(
+                file = MediaFileRef(
+                    filename = "LIVE_1.mov",
+                    mimeType = "video/quicktime",
+                    sizeBytes = 2048L,
+                    relativeFolder = "DCIM/Camera/",
+                    uriString = "content://stage2/2",
+                    openInputStream = { error("Companion video stream should not open during Stage 2") },
+                    dateModifiedSeconds = 1_700_000_000L,
+                ),
+                isVideo = true,
+                durationMs = 2_000L,
+                fallbackTimestampMs = 1_767_337_445_000L,
+            ),
+        )
+
+        val candidates = MediaStoreScanner.probeAndPairEntries(
+            entries = entries,
+            selectedFolders = setOf("DCIM/Camera"),
+            skipRawDng = true,
+            exifMetadataReader = exifReader,
+            probeCache = cache,
+            pairingEngine = MediaPairingEngine(MotionPhotoParser(), cache),
+            videoGpsReader = {
+                videoGpsReads.incrementAndGet()
+                GpsCoordinates(latitude = 35.6812, longitude = 139.7671)
+            },
+        )
+
+        assertEquals(1, candidates.size)
+        assertEquals(MediaType.LIVE_PHOTO_PAIR, candidates.single().mediaType)
+        assertEquals("LIVE_1.heic", candidates.single().primary.filename)
+        assertEquals("LIVE_1.mov", candidates.single().companion?.filename)
+        assertEquals(1, imgOpens.get())
+        assertEquals(1, videoGpsReads.get())
+    }
+
+    @Test
+    fun pruneWithLocalBaseline_enforcesOrDoubleKeyAndDirtyRowFallback() {
+        val baseline = listOf(
+            LocalBaselineEntry(
+                relativeFolder = "DCIM/Camera",
+                displayName = "REBUILT.jpg",
+                uriString = "content://old/1",
+                sizeBytes = 100L,
+                dateModifiedSeconds = 1000L,
+            ),
+            LocalBaselineEntry(
+                relativeFolder = "DCIM/Camera",
+                displayName = "BEFORE_RENAME.jpg",
+                uriString = "content://keep/2",
+                sizeBytes = 200L,
+                dateModifiedSeconds = 2000L,
+            ),
+            LocalBaselineEntry(
+                relativeFolder = "DCIM/Camera",
+                displayName = "MODIFIED_SIZE.jpg",
+                uriString = "content://mod/3",
+                sizeBytes = 300L,
+                dateModifiedSeconds = 3000L,
+            ),
+            LocalBaselineEntry(
+                relativeFolder = "DCIM/Camera",
+                displayName = "MODIFIED_MTIME.jpg",
+                uriString = "content://mod/4",
+                sizeBytes = 400L,
+                dateModifiedSeconds = 4000L,
+            ),
+            LocalBaselineEntry(
+                relativeFolder = "DCIM/Camera",
+                displayName = "DIRTY_MTIME.jpg",
+                uriString = "content://dirty/5",
+                sizeBytes = 500L,
+                dateModifiedSeconds = 0L,
+            ),
+        )
+
+        val entries = listOf(
+            // MediaStore rebuilt: URI changed, stableKey matches -> pruned.
+            indexEntry("REBUILT.jpg", "DCIM/Camera/", "content://new/99", sizeBytes = 100L, mtime = 1000L),
+            // In-place rename: displayName changed, uriKey matches -> pruned.
+            indexEntry("AFTER_RENAME.jpg", "DCIM/Camera", "content://keep/2", sizeBytes = 200L, mtime = 2000L),
+            // Same URI, changed size -> kept.
+            indexEntry("MODIFIED_SIZE.jpg", "DCIM/Camera", "content://mod/3", sizeBytes = 301L, mtime = 3000L),
+            // Same URI, changed mtime -> kept.
+            indexEntry("MODIFIED_MTIME.jpg", "DCIM/Camera", "content://mod/4", sizeBytes = 400L, mtime = 4001L),
+            // Dirty baseline row (mtime == 0, size > 0): matches degraded stable key even if mtime is now set.
+            indexEntry("DIRTY_MTIME.jpg", "DCIM/Camera", "content://dirty-new/5", sizeBytes = 500L, mtime = 5005L),
+            // Same URI as normal row but mtime == 0 -> must NOT match normal row (kept).
+            indexEntry("OTHER_ZERO_MTIME.jpg", "DCIM/Camera", "content://mod/3", sizeBytes = 300L, mtime = 0L),
+            // sizeBytes <= 0 never matches baseline -> kept.
+            indexEntry("DIRTY_MTIME.jpg", "DCIM/Camera", "content://dirty/5", sizeBytes = 0L, mtime = 0L),
+        )
+
+        val kept = MediaPairingEngine.pruneWithLocalBaseline(entries, baseline)
+        assertEquals(
+            setOf("MODIFIED_SIZE.jpg", "MODIFIED_MTIME.jpg", "OTHER_ZERO_MTIME.jpg", "DIRTY_MTIME.jpg"),
+            kept.map { it.filename }.toSet(),
+        )
+        assertEquals(4, kept.size)
+        assertEquals(0L, kept.first { it.filename == "DIRTY_MTIME.jpg" }.sizeBytes)
+
+        // Dirty baseline row with changed sizeBytes must NOT match and must be kept.
+        val dirtySizeChanged = listOf(
+            indexEntry("DIRTY_MTIME.jpg", "DCIM/Camera", "content://dirty/5", sizeBytes = 501L, mtime = 0L),
+        )
+        assertEquals(
+            listOf("DIRTY_MTIME.jpg"),
+            MediaPairingEngine.pruneWithLocalBaseline(dirtySizeChanged, baseline).map { it.filename },
+        )
+    }
+
+    @Test
+    fun pruneWithLocalBaseline_handlesDualFileLivePhotoPairsAndLongVideos() {
+        val baseline = listOf(
+            // Both sides of pair A matched -> both pruned.
+            LocalBaselineEntry("DCIM/Camera", "PAIR_A.heic", "content://a/img", 100L, 1000L),
+            LocalBaselineEntry("DCIM/Camera", "PAIR_A.mov", "content://a/vid", 200L, 1000L),
+            // Pair B: image matches, short video changed -> keep BOTH for LIVE_PHOTO_PAIR.
+            LocalBaselineEntry("DCIM/Camera", "PAIR_B.heic", "content://b/img", 100L, 1000L),
+            LocalBaselineEntry("DCIM/Camera", "PAIR_B.mov", "content://b/vid", 200L, 1000L),
+            // Pair C: image changed, short video matches, long video (>10s) matches -> keep pair C image+short video, prune long video.
+            LocalBaselineEntry("DCIM/Camera", "PAIR_C.heic", "content://c/img", 100L, 1000L),
+            LocalBaselineEntry("DCIM/Camera", "PAIR_C.mov", "content://c/vid", 200L, 1000L),
+            LocalBaselineEntry("DCIM/Camera", "PAIR_C.mp4", "content://c/long", 900L, 1000L),
+            // Group D: image matches, long video (>10s) is new -> keep only long video.
+            LocalBaselineEntry("DCIM/Camera", "LONG_D.jpg", "content://d/img", 100L, 1000L),
+        )
+
+        val entries = listOf(
+            indexEntry("PAIR_A.heic", "DCIM/Camera", "content://a/img", 100L, 1000L),
+            indexEntry("PAIR_A.mov", "DCIM/Camera", "content://a/vid", 200L, 1000L, isVideo = true, durationMs = 2_000L),
+            indexEntry("PAIR_B.heic", "DCIM/Camera", "content://b/img", 100L, 1000L),
+            indexEntry("PAIR_B.mov", "DCIM/Camera", "content://b/vid", 250L, 1001L, isVideo = true, durationMs = 2_500L),
+            indexEntry("PAIR_C.heic", "DCIM/Camera", "content://c/img", 150L, 1002L),
+            indexEntry("PAIR_C.mov", "DCIM/Camera", "content://c/vid", 200L, 1000L, isVideo = true, durationMs = 10_000L),
+            indexEntry("PAIR_C.mp4", "DCIM/Camera", "content://c/long", 900L, 1000L, isVideo = true, durationMs = 10_001L),
+            indexEntry("LONG_D.jpg", "DCIM/Camera", "content://d/img", 100L, 1000L),
+            indexEntry("LONG_D.mp4", "DCIM/Camera", "content://d/long", 800L, 1005L, isVideo = true, durationMs = 15_000L),
+        )
+
+        val kept = MediaPairingEngine.pruneWithLocalBaseline(entries, baseline)
+        assertEquals(
+            listOf("PAIR_B.heic", "PAIR_B.mov", "PAIR_C.heic", "PAIR_C.mov", "LONG_D.mp4"),
+            kept.map { it.filename },
+        )
+    }
+
+    private fun indexEntry(
+        filename: String,
+        folder: String,
+        uriString: String,
+        sizeBytes: Long,
+        mtime: Long,
+        isVideo: Boolean = false,
+        durationMs: Long = 0L,
+    ): MediaIndexEntry = MediaIndexEntry(
+        file = MediaFileRef(
+            filename = filename,
+            mimeType = if (isVideo) "video/mp4" else "image/jpeg",
+            sizeBytes = sizeBytes,
+            relativeFolder = folder,
+            uriString = uriString,
+            openInputStream = { error("pruneWithLocalBaseline must never open input streams") },
+            dateModifiedSeconds = mtime,
+        ),
+        isVideo = isVideo,
+        durationMs = durationMs,
+    )
 
     private fun buildMotionPhotoBytes(payloadSize: Int): ByteArray {
         val mp4 = MotionPhotoParserTest.buildFakeMp4Bytes(payloadSize)

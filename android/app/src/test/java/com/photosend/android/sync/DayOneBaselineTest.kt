@@ -1,9 +1,16 @@
 package com.photosend.android.sync
 
+import com.photosend.android.data.FileLocalBaselineStore
+import com.photosend.android.data.FileMediaProbeCache
+import com.photosend.android.media.MediaPairingEngine
 import com.photosend.android.model.DayOneChoice
+import com.photosend.android.model.LocalBaselineEntry
+import com.photosend.android.model.LocalBaselineException
+import com.photosend.android.model.LocalBaselineStore
 import com.photosend.android.model.MediaCandidate
 import com.photosend.android.model.MediaFileRef
 import com.photosend.android.model.MediaFolderInfo
+import com.photosend.android.model.MediaIndexEntry
 import com.photosend.android.model.MediaScanner
 import com.photosend.android.model.MotionPhotoProcessor
 import com.photosend.android.model.MotionPhotoResult
@@ -32,201 +39,705 @@ import okhttp3.mockwebserver.RecordedRequest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.IOException
+import java.nio.file.Files
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
 
 class DayOneBaselineTest {
 
     @Test
-    fun newOnlyBatchesOver1000ItemsWithCompanionHashAndZeroMediaUploads() = runTest {
+    fun newOnlyCreatesLocalSnapshotWithZeroIoZeroCacheAndZeroNetworkIgnoringSkipRawDng() = runTest {
         val server = MockWebServer()
-        val baselineRequests = CopyOnWriteArrayList<RecordedRequest>()
-        val baselineBodies = CopyOnWriteArrayList<String>()
-        val otherPaths = CopyOnWriteArrayList<String>()
-
+        val anyRequests = CopyOnWriteArrayList<String>()
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
-                return when (request.path) {
-                    "/api/v1/health" -> MockResponse()
-                        .addHeader("Content-Type", "application/json; charset=utf-8")
-                        .setBody("""{"status":"ok","version":"0.1","receiver_name":"Receiver"}""")
-
-                    "/api/v1/fingerprints/baseline" -> {
-                        baselineRequests.add(request)
-                        val rawBody = request.body.readUtf8()
-                        baselineBodies.add(rawBody)
-                        val bodyJson = Json.parseToJsonElement(rawBody).jsonObject
-                        val count = bodyJson["items"]!!.jsonArray.size
-                        MockResponse()
-                            .addHeader("Content-Type", "application/json; charset=utf-8")
-                            .setBody("""{"recorded":$count,"already_existed":0}""")
-                    }
-
-                    else -> {
-                        otherPaths.add(request.path.orEmpty())
-                        MockResponse().setResponseCode(500)
-                    }
-                }
+                anyRequests.add("${request.method} ${request.path}")
+                return MockResponse().setResponseCode(500)
             }
         }
         server.start()
+        val tempDir = Files.createTempDirectory("photosend-dayone-zeroio-").toFile()
         try {
-            val totalCount = 1005
-            val candidates = (0 until totalCount).map { i ->
-                val primaryBytes = "primary-item-$i".toByteArray()
-                if (i == 0) {
-                    val companionBytes = "companion-video-$i".toByteArray()
-                    MediaCandidate(
-                        primary = MediaFileRef(
-                            filename = "LIVE_$i.heic",
+            val probeCacheFile = File(tempDir, FileMediaProbeCache.DEFAULT_FILE_NAME)
+            val baselineStore = FileLocalBaselineStore(File(tempDir, FileLocalBaselineStore.DEFAULT_DIR_NAME))
+            val streamOpens = AtomicInteger(0)
+            val videoProbes = AtomicInteger(0)
+            val skipRawFlagsSeen = CopyOnWriteArrayList<Boolean>()
+
+            val indexEntries = buildList {
+                // Dual-file live photo pair (primary + companion video)
+                add(
+                    MediaIndexEntry(
+                        file = MediaFileRef(
+                            filename = "LIVE_0.heic",
                             mimeType = "image/heic",
-                            sizeBytes = primaryBytes.size.toLong(),
+                            sizeBytes = 100L,
                             relativeFolder = "DCIM/Camera",
-                            uriString = "content://media/$i",
-                            openInputStream = { ByteArrayInputStream(primaryBytes) },
+                            uriString = "content://media/live_0",
+                            openInputStream = {
+                                streamOpens.incrementAndGet()
+                                error("NEW_ONLY must not open input stream")
+                            },
+                            dateModifiedSeconds = 1_700_000_000L,
                         ),
-                        companion = MediaFileRef(
-                            filename = "LIVE_$i.mov",
+                        isVideo = false,
+                    ),
+                )
+                add(
+                    MediaIndexEntry(
+                        file = MediaFileRef(
+                            filename = "LIVE_0.mov",
                             mimeType = "video/quicktime",
-                            sizeBytes = companionBytes.size.toLong(),
+                            sizeBytes = 200L,
                             relativeFolder = "DCIM/Camera",
-                            uriString = "content://media/${i}_mov",
-                            openInputStream = { ByteArrayInputStream(companionBytes) },
+                            uriString = "content://media/live_0_mov",
+                            openInputStream = {
+                                streamOpens.incrementAndGet()
+                                error("NEW_ONLY must not open companion stream")
+                            },
+                            dateModifiedSeconds = 1_700_000_000L,
                         ),
-                        mediaType = MediaType.LIVE_PHOTO_PAIR,
-                        takenAt = "2026-01-02T15:04:05+08:00",
-                        relativeFolder = "DCIM/Camera",
-                    )
-                } else {
-                    MediaCandidate(
-                        primary = MediaFileRef(
-                            filename = "IMG_$i.jpg",
-                            mimeType = "image/jpeg",
-                            sizeBytes = primaryBytes.size.toLong(),
+                        isVideo = true,
+                        durationMs = 2_000L,
+                    ),
+                )
+                // Existing RAW DNG included even though target.skipRawDng == true
+                add(
+                    MediaIndexEntry(
+                        file = MediaFileRef(
+                            filename = "RAW_1.dng",
+                            mimeType = "image/x-adobe-dng",
+                            sizeBytes = 300L,
                             relativeFolder = "DCIM/Camera",
-                            uriString = "content://media/$i",
-                            openInputStream = { ByteArrayInputStream(primaryBytes) },
+                            uriString = "content://media/raw_1",
+                            openInputStream = {
+                                streamOpens.incrementAndGet()
+                                error("NEW_ONLY must not open dng stream")
+                            },
+                            dateModifiedSeconds = 1_700_000_001L,
                         ),
-                        mediaType = if (i == 1) MediaType.MOTION_PHOTO else MediaType.PHOTO,
-                        takenAt = "2026-01-02T15:04:05+08:00",
-                        relativeFolder = "DCIM/Camera",
+                        isVideo = false,
+                    ),
+                )
+                repeat(1003) { i ->
+                    add(
+                        MediaIndexEntry(
+                            file = MediaFileRef(
+                                filename = "IMG_$i.jpg",
+                                mimeType = "image/jpeg",
+                                sizeBytes = (50 + i).toLong(),
+                                relativeFolder = "DCIM/Camera",
+                                uriString = "content://media/$i",
+                                openInputStream = {
+                                    streamOpens.incrementAndGet()
+                                    error("NEW_ONLY must not open photo stream")
+                                },
+                                dateModifiedSeconds = 1_700_000_100L + i,
+                            ),
+                            isVideo = false,
+                        ),
                     )
                 }
             }
 
             val targetRepo = InMemoryTargetRepo()
             val tokenStore = InMemoryTokenStore()
-            val checkpointStore = InMemoryCheckpointStore()
-            val target = Target(
-                id = "t1",
-                name = "Receiver",
-                lanHost = "127.0.0.1",
-                port = server.port,
-                deviceId = "dev-1",
-                dayOneModeCompleted = false,
+            targetRepo.upsertTarget(
+                Target(
+                    id = "t1",
+                    name = "Receiver",
+                    lanHost = "127.0.0.1",
+                    port = server.port,
+                    deviceId = "dev-1",
+                    dayOneModeCompleted = false,
+                    skipRawDng = true,
+                ),
             )
-            targetRepo.upsertTarget(target)
             tokenStore.saveToken("t1", "tok-secret-1")
+
+            val scanner = object : MediaScanner {
+                override suspend fun scanIndex(
+                    selectedFolders: Set<String>,
+                    skipRawDng: Boolean,
+                ): List<MediaIndexEntry> {
+                    skipRawFlagsSeen.add(skipRawDng)
+                    return indexEntries
+                }
+
+                override suspend fun probeAndPair(
+                    entries: List<MediaIndexEntry>,
+                    selectedFolders: Set<String>,
+                    skipRawDng: Boolean,
+                ): List<MediaCandidate> {
+                    videoProbes.incrementAndGet()
+                    error("NEW_ONLY must never enter Stage 2 probeAndPair")
+                }
+
+                override suspend fun listFolders(): List<MediaFolderInfo> = emptyList()
+            }
 
             val transport = HttpReceiverTransport()
             val engine = SyncEngine(
                 targetRepository = targetRepo,
                 tokenStore = tokenStore,
-                checkpointStore = checkpointStore,
-                mediaScanner = FakeMediaScanner(candidates),
+                checkpointStore = InMemoryCheckpointStore(),
+                mediaScanner = scanner,
                 motionPhotoProcessor = NoOpMotionPhotoProcessor,
                 transport = transport,
                 endpointResolver = DefaultEndpointResolver(transport),
                 deviceNameProvider = { "Pixel Test" },
+                localBaselineStore = baselineStore,
             )
 
             val result = engine.applyDayOneChoice("t1", DayOneChoice.NEW_ONLY)
             assertTrue("Expected Success, got $result", result is SyncResult.Success)
             val summary = (result as SyncResult.Success).summary
-            assertEquals(totalCount, summary.scannedCount)
-            assertEquals(totalCount, summary.baselineRecordedCount)
+            assertEquals(indexEntries.size, summary.scannedCount)
+            assertEquals(indexEntries.size, summary.baselineRecordedCount)
             assertEquals(0, summary.uploadedCount)
+            assertNull(summary.endpointUsed)
 
-            // Zero uploads or other endpoints hit.
-            assertTrue("Unexpected requests: $otherPaths", otherPaths.isEmpty())
-            assertEquals(2, baselineRequests.size)
+            assertEquals(listOf(false), skipRawFlagsSeen)
+            assertEquals(0, streamOpens.get())
+            assertEquals(0, videoProbes.get())
+            assertFalse("media_probe_cache.ndjson must not be created", probeCacheFile.exists())
+            assertTrue("Expected zero network requests, got $anyRequests", anyRequests.isEmpty())
 
-            assertEquals("Bearer tok-secret-1", baselineRequests[0].getHeader("Authorization"))
-            assertEquals("Bearer tok-secret-1", baselineRequests[1].getHeader("Authorization"))
+            val persisted = baselineStore.load("t1")
+            assertNotNull(persisted)
+            assertEquals(indexEntries.size, persisted!!.size)
+            assertTrue(persisted.any { it.displayName == "RAW_1.dng" })
+            assertTrue(persisted.any { it.displayName == "LIVE_0.mov" })
 
-            val batch1 = Json.parseToJsonElement(baselineBodies[0])
-                .jsonObject["items"]!!.jsonArray
-            val batch2 = Json.parseToJsonElement(baselineBodies[1])
-                .jsonObject["items"]!!.jsonArray
-            assertEquals(1000, batch1.size)
-            assertEquals(5, batch2.size)
-
-            // First item is live_photo_pair and carries companion_original_sha256.
-            val liveItem = batch1[0].jsonObject
-            assertEquals("live_photo_pair", liveItem["media_type"]!!.jsonPrimitive.content)
-            assertEquals(
-                HashUtils.sha256Hex("primary-item-0".toByteArray()),
-                liveItem["original_sha256"]!!.jsonPrimitive.content,
-            )
-            assertEquals(
-                HashUtils.sha256Hex("companion-video-0".toByteArray()),
-                liveItem["companion_original_sha256"]!!.jsonPrimitive.content,
-            )
-
-            // Non-live_photo_pair items must NOT contain companion_original_sha256.
-            val motionItem = batch1[1].jsonObject
-            assertEquals("motion_photo", motionItem["media_type"]!!.jsonPrimitive.content)
-            assertFalse(motionItem.containsKey("companion_original_sha256"))
-
-            val photoItem = batch1[2].jsonObject
-            assertEquals("photo", photoItem["media_type"]!!.jsonPrimitive.content)
-            assertFalse(photoItem.containsKey("companion_original_sha256"))
-
-            val updatedTarget = targetRepo.getTarget("t1")
-            assertNotNull(updatedTarget)
-            assertTrue(updatedTarget!!.dayOneModeCompleted)
+            val updatedTarget = targetRepo.getTarget("t1")!!
+            assertTrue(updatedTarget.dayOneModeCompleted)
+            assertTrue(updatedTarget.usesLocalBaseline)
+            assertEquals(indexEntries.size, updatedTarget.baselineEntryCount)
             assertNotNull(updatedTarget.lastSyncAt)
+            assertNull(updatedTarget.lastError)
         } finally {
             server.shutdown()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun newOnlySaveFailureLeavesTargetIncomplete() = runTest {
+        val failingStore = object : LocalBaselineStore {
+            override fun load(targetId: String): List<LocalBaselineEntry>? = null
+            override fun save(targetId: String, entries: List<LocalBaselineEntry>) {
+                throw IOException("disk full")
+            }
+            override fun delete(targetId: String) = Unit
+        }
+
+        val targetRepo = InMemoryTargetRepo()
+        targetRepo.upsertTarget(
+            Target(
+                id = "t-save-fail",
+                name = "R",
+                lanHost = "127.0.0.1",
+                port = 8080,
+                deviceId = "d-1",
+                dayOneModeCompleted = false,
+            ),
+        )
+
+        val transport = HttpReceiverTransport()
+        val engine = SyncEngine(
+            targetRepository = targetRepo,
+            tokenStore = InMemoryTokenStore(),
+            checkpointStore = InMemoryCheckpointStore(),
+            mediaScanner = FakeMediaScanner(
+                indexEntries = listOf(
+                    MediaIndexEntry(
+                        file = MediaFileRef(
+                            filename = "IMG_1.jpg",
+                            mimeType = "image/jpeg",
+                            sizeBytes = 100L,
+                            relativeFolder = "DCIM/Camera",
+                            uriString = "content://media/1",
+                            openInputStream = { error("Must not open stream") },
+                            dateModifiedSeconds = 1_700_000_000L,
+                        ),
+                        isVideo = false,
+                    ),
+                ),
+            ),
+            motionPhotoProcessor = NoOpMotionPhotoProcessor,
+            transport = transport,
+            endpointResolver = DefaultEndpointResolver(transport),
+            deviceNameProvider = { "Pixel" },
+            localBaselineStore = failingStore,
+        )
+
+        val result = engine.applyDayOneChoice("t-save-fail", DayOneChoice.NEW_ONLY)
+        assertTrue(result is SyncResult.Failure)
+
+        val target = targetRepo.getTarget("t-save-fail")!!
+        assertFalse(target.dayOneModeCompleted)
+        assertFalse(target.usesLocalBaseline)
+        assertEquals(0, target.baselineEntryCount)
+        assertNotNull(target.lastError)
+    }
+
+    @Test
+    fun incrementalSyncSkipsBaselineWithZeroReadsAndAllowsNewEditsAndOldExifAndRawToggle() = runTest {
+        val receiver = RecordingReceiver()
+        receiver.server.start()
+        val tempDir = Files.createTempDirectory("photosend-incremental-").toFile()
+        try {
+            val baselineStore = FileLocalBaselineStore(File(tempDir, FileLocalBaselineStore.DEFAULT_DIR_NAME))
+            val oldStreamOpens = AtomicInteger(0)
+            val oldVideoProbes = AtomicInteger(0)
+
+            val oldPhotoBytes = "old-photo".toByteArray()
+            val oldDngBytes = "old-dng".toByteArray()
+            val oldEditedBytesV1 = "edited-v1".toByteArray()
+            val oldEditedBytesV2 = "edited-v2-hdr-final".toByteArray()
+            val newBurst1Bytes = "burst-1".toByteArray()
+            val newBurst2Bytes = "burst-2".toByteArray()
+            val newOldExifBytes = "old-exif-imported".toByteArray()
+            val newDngBytes = "new-dng".toByteArray()
+            val clockRollbackBytes = "clock-rollback".toByteArray()
+
+            val dayOneEntries = listOf(
+                indexEntry("OLD_REBUILT.jpg", "DCIM/Camera", "content://old/1", oldPhotoBytes, 1_700_000_000L, opens = oldStreamOpens),
+                indexEntry("OLD_VIDEO.mp4", "DCIM/Camera", "content://old/vid", "old-video-bytes".toByteArray(), 1_700_000_000L, isVideo = true, durationMs = 20_000L, opens = oldStreamOpens),
+                indexEntry("OLD_BEFORE_RENAME.jpg", "DCIM/Camera", "content://old/rename", "rename-bytes".toByteArray(), 1_700_000_001L, opens = oldStreamOpens),
+                indexEntry("OLD_RAW.dng", "DCIM/Camera", "content://old/dng", oldDngBytes, 1_700_000_002L, mime = "image/x-adobe-dng", opens = oldStreamOpens),
+                indexEntry("OLD_EDITED.jpg", "DCIM/Camera", "content://old/edit", oldEditedBytesV1, 1_700_000_003L, opens = oldStreamOpens),
+                indexEntry("OLD_DIRTY.jpg", "DCIM/Camera", "content://old/dirty", "dirty-bytes".toByteArray(), 0L, opens = oldStreamOpens),
+            )
+
+            var currentEntries = dayOneEntries
+            val targetRepo = InMemoryTargetRepo()
+            val tokenStore = InMemoryTokenStore()
+            targetRepo.upsertTarget(
+                Target(
+                    id = "t-inc",
+                    name = "R",
+                    lanHost = "127.0.0.1",
+                    port = receiver.server.port,
+                    deviceId = "d-inc",
+                    dayOneModeCompleted = false,
+                    skipRawDng = true,
+                ),
+            )
+            tokenStore.saveToken("t-inc", "tok-inc")
+
+            val scanner = object : MediaScanner {
+                override suspend fun scanIndex(
+                    selectedFolders: Set<String>,
+                    skipRawDng: Boolean,
+                ): List<MediaIndexEntry> {
+                    return if (skipRawDng) {
+                        currentEntries.filterNot { it.filename.endsWith(".dng", ignoreCase = true) }
+                    } else {
+                        currentEntries
+                    }
+                }
+
+                override suspend fun probeAndPair(
+                    entries: List<MediaIndexEntry>,
+                    selectedFolders: Set<String>,
+                    skipRawDng: Boolean,
+                ): List<MediaCandidate> {
+                    val out = mutableListOf<MediaCandidate>()
+                    for (e in entries) {
+                        if (e.isVideo) {
+                            oldVideoProbes.incrementAndGet()
+                        }
+                        val takenAt = if (e.filename == "IMPORTED_OLD_EXIF.jpg") {
+                            "2019-03-04T05:06:07Z"
+                        } else {
+                            "2026-01-02T15:04:05Z"
+                        }
+                        out.add(
+                            MediaCandidate(
+                                primary = e.file,
+                                mediaType = if (e.isVideo) MediaType.VIDEO else MediaType.PHOTO,
+                                takenAt = takenAt,
+                                relativeFolder = MediaPairingEngine.normalizeRelativeFolder(e.relativeFolder),
+                            ),
+                        )
+                    }
+                    return out
+                }
+
+                override suspend fun listFolders(): List<MediaFolderInfo> = emptyList()
+            }
+
+            val transport = HttpReceiverTransport()
+            val engine = SyncEngine(
+                targetRepository = targetRepo,
+                tokenStore = tokenStore,
+                checkpointStore = InMemoryCheckpointStore(),
+                mediaScanner = scanner,
+                motionPhotoProcessor = NoOpMotionPhotoProcessor,
+                transport = transport,
+                endpointResolver = DefaultEndpointResolver(transport),
+                deviceNameProvider = { "Pixel" },
+                localBaselineStore = baselineStore,
+            )
+
+            // Step 1: Day-1 NEW_ONLY snapshots everything including OLD_RAW.dng with zero I/O.
+            val initRes = engine.applyDayOneChoice("t-inc", DayOneChoice.NEW_ONLY)
+            assertTrue("Expected Success, got $initRes", initRes is SyncResult.Success)
+            assertEquals(0, oldStreamOpens.get())
+            assertEquals(0, oldVideoProbes.get())
+            assertEquals(6, targetRepo.getTarget("t-inc")!!.baselineEntryCount)
+
+            // Step 2: Turn off skipRawDng; MediaStore rebuilt (URI changed), in-place rename,
+            // post-shot HDR overwrite, same-second bursts, clock rollback, old EXIF import, new DNG.
+            targetRepo.updateTarget("t-inc") { it.copy(skipRawDng = false) }
+            currentEntries = listOf(
+                // Baseline hit via stableKey despite URI change -> 0 reads.
+                indexEntry("OLD_REBUILT.jpg", "DCIM/Camera", "content://rebuilt/101", oldPhotoBytes, 1_700_000_000L, opens = oldStreamOpens),
+                // Baseline hit -> 0 reads, 0 video probes.
+                indexEntry("OLD_VIDEO.mp4", "DCIM/Camera", "content://old/vid", "old-video-bytes".toByteArray(), 1_700_000_000L, isVideo = true, durationMs = 20_000L, opens = oldStreamOpens),
+                // Baseline hit via uriKey despite rename -> 0 reads.
+                indexEntry("OLD_AFTER_RENAME.jpg", "DCIM/Camera", "content://old/rename", "rename-bytes".toByteArray(), 1_700_000_001L, opens = oldStreamOpens),
+                // Old .dng was snapshotted despite skipRawDng=true -> must NOT flood now!
+                indexEntry("OLD_RAW.dng", "DCIM/Camera", "content://old/dng", oldDngBytes, 1_700_000_002L, mime = "image/x-adobe-dng", opens = oldStreamOpens),
+                // Dirty baseline row (mtime=0) -> still pruned when size matches.
+                indexEntry("OLD_DIRTY.jpg", "DCIM/Camera", "content://old/dirty-new", "dirty-bytes".toByteArray(), 1_700_000_010L, opens = oldStreamOpens),
+                // Post-shot HDR overwrite (size & mtime changed) -> uploaded.
+                indexEntry("OLD_EDITED.jpg", "DCIM/Camera", "content://old/edit", oldEditedBytesV2, 1_700_000_050L),
+                // Same-second burst & pairing-instant shot -> uploaded.
+                indexEntry("BURST_1.jpg", "DCIM/Camera", "content://new/b1", newBurst1Bytes, 1_700_000_000L),
+                indexEntry("BURST_2.jpg", "DCIM/Camera", "content://new/b2", newBurst2Bytes, 1_700_000_000L),
+                // System clock rolled back below pairing moment -> uploaded.
+                indexEntry("CLOCK_ROLLBACK.jpg", "DCIM/Camera", "content://new/cr", clockRollbackBytes, 1_600_000_000L),
+                // Old EXIF takenAt imported newly -> uploaded.
+                indexEntry("IMPORTED_OLD_EXIF.jpg", "DCIM/Camera", "content://new/exif", newOldExifBytes, 1_700_000_200L),
+                // New DNG after toggling skipRawDng=false -> uploaded.
+                indexEntry("NEW_RAW.dng", "DCIM/Camera", "content://new/dng", newDngBytes, 1_700_000_300L, mime = "image/x-adobe-dng"),
+            )
+
+            val syncRes = engine.syncTarget("t-inc")
+            assertTrue("Expected Success, got $syncRes", syncRes is SyncResult.Success)
+            val summary = (syncRes as SyncResult.Success).summary
+            assertEquals(6, summary.uploadedCount)
+            assertEquals(0, oldStreamOpens.get())
+            assertEquals(0, oldVideoProbes.get())
+            assertEquals(
+                setOf(
+                    "OLD_EDITED.jpg",
+                    "BURST_1.jpg",
+                    "BURST_2.jpg",
+                    "CLOCK_ROLLBACK.jpg",
+                    "IMPORTED_OLD_EXIF.jpg",
+                    "NEW_RAW.dng",
+                ),
+                receiver.committedFilenames.toSet(),
+            )
+        } finally {
+            receiver.server.shutdown()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun syncTargetFailsClosedOnMissingCorruptedOrTruncatedBaselineWithZeroNetwork() = runTest {
+        val server = MockWebServer()
+        val anyRequests = CopyOnWriteArrayList<String>()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                anyRequests.add("${request.method} ${request.path}")
+                return MockResponse().setResponseCode(500)
+            }
+        }
+        server.start()
+        val tempDir = Files.createTempDirectory("photosend-failclosed-").toFile()
+        try {
+            val baselineStore = FileLocalBaselineStore(File(tempDir, FileLocalBaselineStore.DEFAULT_DIR_NAME))
+            val targetRepo = InMemoryTargetRepo()
+            val tokenStore = InMemoryTokenStore()
+            val transport = HttpReceiverTransport()
+            val engine = SyncEngine(
+                targetRepository = targetRepo,
+                tokenStore = tokenStore,
+                checkpointStore = InMemoryCheckpointStore(),
+                mediaScanner = FakeMediaScanner(),
+                motionPhotoProcessor = NoOpMotionPhotoProcessor,
+                transport = transport,
+                endpointResolver = DefaultEndpointResolver(transport),
+                deviceNameProvider = { "Pixel" },
+                localBaselineStore = baselineStore,
+            )
+
+            // 1. Missing file with baselineEntryCount > 0 -> Fail-Closed.
+            targetRepo.upsertTarget(
+                Target(
+                    id = "t-missing",
+                    name = "R",
+                    lanHost = "127.0.0.1",
+                    port = server.port,
+                    deviceId = "d-1",
+                    dayOneModeCompleted = true,
+                    usesLocalBaseline = true,
+                    baselineEntryCount = 2,
+                ),
+            )
+            tokenStore.saveToken("t-missing", "tok-1")
+            val missingRes = engine.syncTarget("t-missing")
+            assertTrue(missingRes is SyncResult.Failure)
+            assertNotNull(targetRepo.getTarget("t-missing")!!.lastError)
+
+            // 2. Corrupted JSON -> Fail-Closed.
+            targetRepo.upsertTarget(
+                Target(
+                    id = "t-corrupt",
+                    name = "R",
+                    lanHost = "127.0.0.1",
+                    port = server.port,
+                    deviceId = "d-2",
+                    dayOneModeCompleted = true,
+                    usesLocalBaseline = true,
+                    baselineEntryCount = 1,
+                ),
+            )
+            tokenStore.saveToken("t-corrupt", "tok-2")
+            baselineStore.fileFor("t-corrupt").apply {
+                parentFile?.mkdirs()
+                writeText("{broken\n")
+            }
+            val corruptRes = engine.syncTarget("t-corrupt")
+            assertTrue(corruptRes is SyncResult.Failure)
+            assertNotNull(targetRepo.getTarget("t-corrupt")!!.lastError)
+
+            // 3. Row count < baselineEntryCount -> Fail-Closed.
+            targetRepo.upsertTarget(
+                Target(
+                    id = "t-short",
+                    name = "R",
+                    lanHost = "127.0.0.1",
+                    port = server.port,
+                    deviceId = "d-3",
+                    dayOneModeCompleted = true,
+                    usesLocalBaseline = true,
+                    baselineEntryCount = 2,
+                ),
+            )
+            tokenStore.saveToken("t-short", "tok-3")
+            baselineStore.save(
+                "t-short",
+                listOf(LocalBaselineEntry("DCIM/Camera", "A.jpg", "content://1", 10L, 100L)),
+            )
+            val shortRes = engine.syncTarget("t-short")
+            assertTrue(shortRes is SyncResult.Failure)
+            assertNotNull(targetRepo.getTarget("t-short")!!.lastError)
+
+            // 4. baselineEntryCount == 0 and file exists but corrupted -> Fail-Closed.
+            targetRepo.upsertTarget(
+                Target(
+                    id = "t-zero-corrupt",
+                    name = "R",
+                    lanHost = "127.0.0.1",
+                    port = server.port,
+                    deviceId = "d-4",
+                    dayOneModeCompleted = true,
+                    usesLocalBaseline = true,
+                    baselineEntryCount = 0,
+                ),
+            )
+            tokenStore.saveToken("t-zero-corrupt", "tok-4")
+            baselineStore.fileFor("t-zero-corrupt").apply {
+                parentFile?.mkdirs()
+                writeText("not-json\n")
+            }
+            val zeroCorruptRes = engine.syncTarget("t-zero-corrupt")
+            assertTrue(zeroCorruptRes is SyncResult.Failure)
+            assertNotNull(targetRepo.getTarget("t-zero-corrupt")!!.lastError)
+
+            assertTrue("Fail-Closed must emit 0 network requests, got $anyRequests", anyRequests.isEmpty())
+        } finally {
+            server.shutdown()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun syncTargetAllowsMissingBaselineWhenEntryCountIsZero() = runTest {
+        val receiver = RecordingReceiver()
+        receiver.server.start()
+        val tempDir = Files.createTempDirectory("photosend-empty-baseline-").toFile()
+        try {
+            val baselineStore = FileLocalBaselineStore(File(tempDir, FileLocalBaselineStore.DEFAULT_DIR_NAME))
+            val targetRepo = InMemoryTargetRepo()
+            val tokenStore = InMemoryTokenStore()
+            targetRepo.upsertTarget(
+                Target(
+                    id = "t-zero-ok",
+                    name = "R",
+                    lanHost = "127.0.0.1",
+                    port = receiver.server.port,
+                    deviceId = "d-0",
+                    dayOneModeCompleted = true,
+                    usesLocalBaseline = true,
+                    baselineEntryCount = 0,
+                ),
+            )
+            tokenStore.saveToken("t-zero-ok", "tok-0")
+
+            val newPhoto = indexEntry("FIRST.jpg", "DCIM/Camera", "content://new/1", "first-bytes".toByteArray(), 1_700_000_000L)
+            val transport = HttpReceiverTransport()
+            val engine = SyncEngine(
+                targetRepository = targetRepo,
+                tokenStore = tokenStore,
+                checkpointStore = InMemoryCheckpointStore(),
+                mediaScanner = FakeMediaScanner(indexEntries = listOf(newPhoto)),
+                motionPhotoProcessor = NoOpMotionPhotoProcessor,
+                transport = transport,
+                endpointResolver = DefaultEndpointResolver(transport),
+                deviceNameProvider = { "Pixel" },
+                localBaselineStore = baselineStore,
+            )
+
+            val res = engine.syncTarget("t-zero-ok")
+            assertTrue("Expected Success, got $res", res is SyncResult.Success)
+            assertEquals(1, (res as SyncResult.Success).summary.uploadedCount)
+            assertEquals(listOf("FIRST.jpg"), receiver.committedFilenames)
+        } finally {
+            receiver.server.shutdown()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun enableFolderWithBaselineMergesZeroIoAndFailsClosedWithoutMutatingTarget() = runTest {
+        val tempDir = Files.createTempDirectory("photosend-enable-folder-").toFile()
+        try {
+            val baselineStore = FileLocalBaselineStore(File(tempDir, FileLocalBaselineStore.DEFAULT_DIR_NAME))
+            val existing = listOf(
+                LocalBaselineEntry("DCIM/Camera", "CAM_1.jpg", "content://cam/1", 100L, 1_700_000_000L),
+            )
+            baselineStore.save("t-folder", existing)
+
+            val targetRepo = InMemoryTargetRepo()
+            targetRepo.upsertTarget(
+                Target(
+                    id = "t-folder",
+                    name = "R",
+                    lanHost = "127.0.0.1",
+                    port = 8080,
+                    deviceId = "d-f",
+                    dayOneModeCompleted = true,
+                    usesLocalBaseline = true,
+                    baselineEntryCount = 1,
+                    selectedFolders = setOf("DCIM/Camera"),
+                    skipRawDng = true,
+                ),
+            )
+
+            val seenScanArgs = CopyOnWriteArrayList<Pair<Set<String>, Boolean>>()
+            val scanner = object : MediaScanner {
+                override suspend fun scanIndex(
+                    selectedFolders: Set<String>,
+                    skipRawDng: Boolean,
+                ): List<MediaIndexEntry> {
+                    seenScanArgs.add(selectedFolders to skipRawDng)
+                    return listOf(
+                        indexEntry("SHOT_1.png", "Pictures/Screenshots/", "content://ss/1", ByteArray(200), 1_700_000_001L, mime = "image/png"),
+                        indexEntry("SHOT_2.dng", "Pictures/Screenshots", "content://ss/2", ByteArray(300), 1_700_000_002L, mime = "image/x-adobe-dng"),
+                    )
+                }
+
+                override suspend fun probeAndPair(
+                    entries: List<MediaIndexEntry>,
+                    selectedFolders: Set<String>,
+                    skipRawDng: Boolean,
+                ): List<MediaCandidate> {
+                    error("enableFolderWithBaseline must not run Stage 2")
+                }
+
+                override suspend fun listFolders(): List<MediaFolderInfo> = emptyList()
+            }
+
+            val transport = HttpReceiverTransport()
+            val engine = SyncEngine(
+                targetRepository = targetRepo,
+                tokenStore = InMemoryTokenStore(),
+                checkpointStore = InMemoryCheckpointStore(),
+                mediaScanner = scanner,
+                motionPhotoProcessor = NoOpMotionPhotoProcessor,
+                transport = transport,
+                endpointResolver = DefaultEndpointResolver(transport),
+                deviceNameProvider = { "Pixel" },
+                localBaselineStore = baselineStore,
+            )
+
+            val okRes = engine.enableFolderWithBaseline("t-folder", "/Pictures\\Screenshots/")
+            assertTrue("Expected success, got $okRes", okRes.isSuccess)
+            val updated = okRes.getOrThrow()
+            assertEquals(setOf("DCIM/Camera", "Pictures/Screenshots"), updated.selectedFolders)
+            assertEquals(3, updated.baselineEntryCount)
+            assertEquals(listOf(setOf("Pictures/Screenshots") to false), seenScanArgs)
+            assertEquals(3, baselineStore.load("t-folder")!!.size)
+
+            // Corrupt baseline and verify Fail-Closed does not touch selectedFolders or baselineEntryCount.
+            baselineStore.fileFor("t-folder").writeText("{corrupt\n")
+            val failRes = engine.enableFolderWithBaseline("t-folder", "Download/Telegram")
+            assertTrue(failRes.isFailure)
+            assertTrue(failRes.exceptionOrNull() is LocalBaselineException)
+            val afterFail = targetRepo.getTarget("t-folder")!!
+            assertEquals(setOf("DCIM/Camera", "Pictures/Screenshots"), afterFail.selectedFolders)
+            assertEquals(3, afterFail.baselineEntryCount)
+            assertNotNull(afterFail.lastError)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun deleteTargetRemovesPersistedBaselineFileOnlyForDeletedTarget() = runTest {
+        val tempDir = Files.createTempDirectory("photosend-delete-baseline-").toFile()
+        try {
+            val baselineStore = FileLocalBaselineStore(File(tempDir, FileLocalBaselineStore.DEFAULT_DIR_NAME))
+            baselineStore.save("t-del", listOf(LocalBaselineEntry("DCIM/Camera", "A.jpg", "content://1", 10L, 100L)))
+            baselineStore.save("t-keep", listOf(LocalBaselineEntry("DCIM/Camera", "B.jpg", "content://2", 20L, 200L)))
+            baselineStore.tempFileForTarget("t-del").writeText("leftover")
+
+            val targetRepo = InMemoryTargetRepo()
+            targetRepo.upsertTarget(Target("t-del", "Del", "127.0.0.1", port = 8080, deviceId = "d1"))
+            targetRepo.upsertTarget(Target("t-keep", "Keep", "127.0.0.1", port = 8080, deviceId = "d2"))
+
+            val transport = HttpReceiverTransport()
+            val engine = SyncEngine(
+                targetRepository = targetRepo,
+                tokenStore = InMemoryTokenStore(),
+                checkpointStore = InMemoryCheckpointStore(),
+                mediaScanner = FakeMediaScanner(),
+                motionPhotoProcessor = NoOpMotionPhotoProcessor,
+                transport = transport,
+                endpointResolver = DefaultEndpointResolver(transport),
+                deviceNameProvider = { "Pixel" },
+                localBaselineStore = baselineStore,
+            )
+
+            engine.deleteTarget("t-del")
+            assertFalse(baselineStore.fileFor("t-del").exists())
+            assertFalse(baselineStore.tempFileForTarget("t-del").exists())
+            assertTrue(baselineStore.fileFor("t-keep").exists())
+        } finally {
+            tempDir.deleteRecursively()
         }
     }
 
     @Test
     fun allExistingSkipsBaselineAndUploadsNormally() = runTest {
-        val server = MockWebServer()
-        val paths = CopyOnWriteArrayList<String>()
-        val photoBytes = "existing-photo-bytes".toByteArray()
-        val photoHash = HashUtils.sha256Hex(photoBytes)
-        var receivedBytes = ByteArray(0)
-
-        server.dispatcher = object : Dispatcher() {
-            override fun dispatch(request: RecordedRequest): MockResponse {
-                val path = request.path.orEmpty()
-                paths.add(path)
-                return when {
-                    path == "/api/v1/health" -> jsonResponse("""{"status":"ok","version":"0.1","receiver_name":"R"}""")
-                    path == "/api/v1/fingerprints/check" -> jsonResponse(
-                        """{"existing":[],"missing":["$photoHash"]}""",
-                    )
-                    path.startsWith("/api/v1/uploads/") && path.contains("/chunks?") -> {
-                        val chunk = request.body.readByteArray()
-                        receivedBytes += chunk
-                        val uploadId = path.removePrefix("/api/v1/uploads/").substringBefore("/")
-                        jsonResponse(
-                            """{"upload_id":"$uploadId","part":"primary","received_bytes":${receivedBytes.size}}""",
-                        )
-                    }
-                    path.startsWith("/api/v1/uploads/") && path.endsWith("/commit") -> jsonResponse(
-                        """{"status":"imported","original_sha256":"$photoHash","destination":"local_folder","degraded_static":false}""",
-                    )
-                    else -> MockResponse().setResponseCode(404)
-                }
-            }
-        }
-        server.start()
+        val receiver = RecordingReceiver()
+        receiver.server.start()
         try {
+            val photoBytes = "existing-photo-bytes".toByteArray()
             val targetRepo = InMemoryTargetRepo()
             val tokenStore = InMemoryTokenStore()
             targetRepo.upsertTarget(
@@ -234,7 +745,7 @@ class DayOneBaselineTest {
                     id = "t-all",
                     name = "R",
                     lanHost = "127.0.0.1",
-                    port = server.port,
+                    port = receiver.server.port,
                     deviceId = "dev-all",
                     dayOneModeCompleted = false,
                 ),
@@ -260,7 +771,7 @@ class DayOneBaselineTest {
                 targetRepository = targetRepo,
                 tokenStore = tokenStore,
                 checkpointStore = InMemoryCheckpointStore(),
-                mediaScanner = FakeMediaScanner(listOf(candidate)),
+                mediaScanner = FakeMediaScanner(candidates = listOf(candidate)),
                 motionPhotoProcessor = NoOpMotionPhotoProcessor,
                 transport = transport,
                 endpointResolver = DefaultEndpointResolver(transport),
@@ -271,29 +782,119 @@ class DayOneBaselineTest {
             assertTrue("Expected Success, got $result", result is SyncResult.Success)
             val summary = (result as SyncResult.Success).summary
             assertEquals(1, summary.uploadedCount)
-            assertFalse(paths.any { it == "/api/v1/fingerprints/baseline" })
-            assertTrue(paths.any { it == "/api/v1/fingerprints/check" })
-            assertTrue(photoBytes.contentEquals(receivedBytes))
-            assertTrue(targetRepo.getTarget("t-all")!!.dayOneModeCompleted)
+            assertFalse(receiver.paths.any { it == "/api/v1/fingerprints/baseline" })
+            assertTrue(receiver.paths.any { it == "/api/v1/fingerprints/check" })
+            assertEquals(listOf("IMG_EXISTING.jpg"), receiver.committedFilenames)
+            val updated = targetRepo.getTarget("t-all")!!
+            assertTrue(updated.dayOneModeCompleted)
+            assertFalse(updated.usesLocalBaseline)
+            assertEquals(0, updated.baselineEntryCount)
         } finally {
-            server.shutdown()
+            receiver.server.shutdown()
         }
     }
 
-    private fun jsonResponse(body: String): MockResponse {
-        return MockResponse()
-            .setResponseCode(200)
-            .addHeader("Content-Type", "application/json; charset=utf-8")
-            .setBody(body)
+    private fun indexEntry(
+        filename: String,
+        folder: String,
+        uriString: String,
+        bytes: ByteArray,
+        dateModifiedSeconds: Long,
+        mime: String = "image/jpeg",
+        isVideo: Boolean = false,
+        durationMs: Long = 0L,
+        opens: AtomicInteger? = null,
+    ): MediaIndexEntry = MediaIndexEntry(
+        file = MediaFileRef(
+            filename = filename,
+            mimeType = mime,
+            sizeBytes = bytes.size.toLong(),
+            relativeFolder = folder,
+            uriString = uriString,
+            openInputStream = {
+                opens?.incrementAndGet()
+                ByteArrayInputStream(bytes)
+            },
+            dateModifiedSeconds = dateModifiedSeconds,
+        ),
+        isVideo = isVideo,
+        durationMs = durationMs,
+    )
+
+    private class RecordingReceiver {
+        val server = MockWebServer()
+        val paths = CopyOnWriteArrayList<String>()
+        val committedFilenames = CopyOnWriteArrayList<String>()
+        private val stagedBytes = ConcurrentHashMap<String, ByteArray>()
+
+        init {
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val path = request.requestUrl?.encodedPath.orEmpty()
+                    paths.add(path)
+                    return when {
+                        path == "/api/v1/health" -> jsonResponse("""{"status":"ok","version":"0.1","receiver_name":"R"}""")
+                        path == "/api/v1/fingerprints/check" -> {
+                            val body = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
+                            val hashes = body["hashes"]!!.jsonArray.map { it.jsonPrimitive.content }
+                            val missingJson = hashes.joinToString(",") { "\"$it\"" }
+                            jsonResponse("""{"existing":[],"missing":[$missingJson]}""")
+                        }
+                        path.startsWith("/api/v1/uploads/") && path.endsWith("/chunks") -> {
+                            val uploadId = path.removePrefix("/api/v1/uploads/").removeSuffix("/chunks")
+                            val chunk = request.body.readByteArray()
+                            val next = (stagedBytes[uploadId] ?: ByteArray(0)) + chunk
+                            stagedBytes[uploadId] = next
+                            jsonResponse("""{"upload_id":"$uploadId","part":"primary","received_bytes":${next.size}}""")
+                        }
+                        path.startsWith("/api/v1/uploads/") && path.endsWith("/commit") -> {
+                            val commit = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
+                            val hash = commit["original_sha256"]!!.jsonPrimitive.content
+                            committedFilenames.add(commit["filename"]!!.jsonPrimitive.content)
+                            jsonResponse(
+                                """{"status":"imported","original_sha256":"$hash","destination":"local_folder","degraded_static":false}""",
+                            )
+                        }
+                        else -> MockResponse().setResponseCode(404)
+                    }
+                }
+            }
+        }
+
+        private fun jsonResponse(body: String): MockResponse {
+            return MockResponse()
+                .setResponseCode(200)
+                .addHeader("Content-Type", "application/json; charset=utf-8")
+                .setBody(body)
+        }
     }
 
     private class FakeMediaScanner(
-        private val items: List<MediaCandidate>,
+        private val candidates: List<MediaCandidate> = emptyList(),
+        private val indexEntries: List<MediaIndexEntry> = emptyList(),
     ) : MediaScanner {
+        override suspend fun scanIndex(
+            selectedFolders: Set<String>,
+            skipRawDng: Boolean,
+        ): List<MediaIndexEntry> = indexEntries
+
+        override suspend fun probeAndPair(
+            entries: List<MediaIndexEntry>,
+            selectedFolders: Set<String>,
+            skipRawDng: Boolean,
+        ): List<MediaCandidate> = entries.map { entry ->
+            MediaCandidate(
+                primary = entry.file,
+                mediaType = if (entry.isVideo) MediaType.VIDEO else MediaType.PHOTO,
+                takenAt = "2026-01-02T15:04:05Z",
+                relativeFolder = MediaPairingEngine.normalizeRelativeFolder(entry.relativeFolder),
+            )
+        }
+
         override suspend fun scanCandidates(
             selectedFolders: Set<String>,
             skipRawDng: Boolean,
-        ): List<MediaCandidate> = items
+        ): List<MediaCandidate> = candidates
 
         override suspend fun listFolders(): List<MediaFolderInfo> = emptyList()
     }

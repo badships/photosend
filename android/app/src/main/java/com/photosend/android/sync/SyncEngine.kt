@@ -1,11 +1,17 @@
 package com.photosend.android.sync
 
+import com.photosend.android.media.MediaPairingEngine
 import com.photosend.android.model.DEFAULT_SELECTED_FOLDERS
 import com.photosend.android.model.DayOneChoice
 import com.photosend.android.model.EndpointResolver
+import com.photosend.android.model.InMemoryLocalBaselineStore
 import com.photosend.android.model.InMemoryMediaProbeCache
+import com.photosend.android.model.LocalBaselineEntry
+import com.photosend.android.model.LocalBaselineException
+import com.photosend.android.model.LocalBaselineStore
 import com.photosend.android.model.MediaCandidate
 import com.photosend.android.model.MediaFileRef
+import com.photosend.android.model.MediaIndexEntry
 import com.photosend.android.model.MediaProbeCache
 import com.photosend.android.model.MediaProbeCacheEntry
 import com.photosend.android.model.MediaScanner
@@ -68,6 +74,7 @@ class SyncEngine(
     private val clock: () -> Instant = { Instant.now() },
     private val uuidProvider: () -> String = { UUID.randomUUID().toString() },
     private val probeCache: MediaProbeCache = InMemoryMediaProbeCache(),
+    private val localBaselineStore: LocalBaselineStore = InMemoryLocalBaselineStore(),
 ) : SyncCoordinator {
 
     init {
@@ -158,6 +165,53 @@ class SyncEngine(
         }
     }
 
+    override suspend fun enableFolderWithBaseline(
+        targetId: String,
+        relativeFolder: String,
+    ): Result<Target> {
+        val mutex = mutexFor(targetId)
+        if (!mutex.tryLock()) {
+            return Result.failure(IllegalStateException("Sync already in progress for target"))
+        }
+        return try {
+            val target = targetRepository.getTarget(targetId)
+                ?: return Result.failure(IllegalStateException("Target not found"))
+            val normalizedFolder = MediaPairingEngine.normalizeRelativeFolder(relativeFolder)
+            if (normalizedFolder.isEmpty()) {
+                return Result.failure(IllegalArgumentException("Folder path must not be empty"))
+            }
+            if (!target.usesLocalBaseline) {
+                return Result.failure(IllegalStateException("Target does not use a local baseline"))
+            }
+
+            val existingBaseline = loadValidatedBaselineLocked(target)
+            val scanned = mediaScanner.scanIndex(setOf(normalizedFolder), skipRawDng = false)
+            val merged = mergeUniqueBaselineEntries(existingBaseline, toUniqueBaselineEntries(scanned))
+            localBaselineStore.save(targetId, merged)
+
+            val updated = targetRepository.updateTarget(targetId) { current ->
+                val updatedFolders = current.selectedFolders
+                    .map(MediaPairingEngine::normalizeRelativeFolder)
+                    .filter { it.isNotEmpty() }
+                    .toSet() + normalizedFolder
+                current.copy(
+                    selectedFolders = updatedFolders,
+                    baselineEntryCount = merged.size,
+                    lastError = null,
+                )
+            } ?: return Result.failure(IllegalStateException("Target not found"))
+            Result.success(updated)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val msg = safeErrorMessage(e)
+            recordTargetError(targetId, msg)
+            Result.failure(e)
+        } finally {
+            mutex.unlock()
+        }
+    }
+
     override suspend fun syncTarget(targetId: String): SyncResult {
         val mutex = mutexFor(targetId)
         if (!mutex.tryLock()) {
@@ -187,6 +241,7 @@ class SyncEngine(
             targetRepository.deleteTarget(targetId)
             tokenStore.deleteToken(targetId)
             checkpointStore.clearForTarget(targetId)
+            localBaselineStore.delete(targetId)
             _progress.update { it - targetId }
         }
     }
@@ -194,77 +249,27 @@ class SyncEngine(
     private suspend fun applyNewOnlyBaselineLocked(target: Target): SyncResult {
         val targetId = target.id
         return try {
-            val token = tokenStore.getToken(targetId)
-            if (token.isNullOrEmpty()) {
-                val msg = "Missing device token for target"
-                recordTargetError(targetId, msg)
-                setProgress(targetId, SyncPhase.FAILED, message = msg)
-                return SyncResult.Failure(msg)
-            }
-
-            setProgress(targetId, SyncPhase.PROBING, message = "Connecting to receiver")
-            val baseUrl = endpointResolver.resolveReachableBaseUrl(target)
-
             setProgress(targetId, SyncPhase.SCANNING, message = "Scanning selected folders")
-            val candidates = mediaScanner.scanCandidates(target.selectedFolders, target.skipRawDng)
+            // Snapshot ignores skipRawDng so existing .dng files never flood if the toggle changes later.
+            val indexEntries = mediaScanner.scanIndex(target.selectedFolders, skipRawDng = false)
+            val baselineEntries = toUniqueBaselineEntries(indexEntries)
 
-            var recordedTotal = 0
-            var alreadyExistedTotal = 0
-
-            if (candidates.isNotEmpty()) {
-                setProgress(
-                    targetId = targetId,
-                    phase = SyncPhase.BASELINING,
-                    currentIndex = 0,
-                    totalCount = candidates.size,
-                    message = "Computing baseline fingerprints",
-                )
-
-                val baselineItems = ArrayList<BaselineItem>(candidates.size)
-                candidates.forEachIndexed { index, candidate ->
-                    val primaryHash = getOrComputeSha256(candidate.primary)
-                    val companionHash = if (candidate.mediaType == MediaType.LIVE_PHOTO_PAIR) {
-                        val companion = candidate.companion
-                            ?: throw IllegalArgumentException(
-                                "live_photo_pair candidate '${candidate.primary.filename}' is missing companion video",
-                            )
-                        getOrComputeSha256(companion)
-                    } else {
-                        null
-                    }
-                    baselineItems.add(
-                        BaselineItem(
-                            originalSha256 = primaryHash,
-                            companionOriginalSha256 = companionHash,
-                            mediaType = candidate.mediaType,
-                            takenAt = candidate.takenAt,
-                            filename = candidate.primary.filename,
-                        ),
-                    )
-                    setProgress(
-                        targetId = targetId,
-                        phase = SyncPhase.BASELINING,
-                        currentIndex = index + 1,
-                        totalCount = candidates.size,
-                        currentFilename = candidate.primary.filename,
-                    )
-                }
-
-                for (batch in baselineItems.chunked(ProtocolConstants.MAX_FINGERPRINT_BATCH_SIZE)) {
-                    val response = transport.registerBaseline(
-                        baseUrl = baseUrl,
-                        token = token,
-                        request = BaselineRequest(batch),
-                    )
-                    recordedTotal += response.recorded
-                    alreadyExistedTotal += response.alreadyExisted
-                }
-            }
+            setProgress(
+                targetId = targetId,
+                phase = SyncPhase.BASELINING,
+                currentIndex = 0,
+                totalCount = baselineEntries.size,
+                message = "Saving local baseline",
+            )
+            // Persist atomically before marking Day-1 complete on Target.
+            localBaselineStore.save(targetId, baselineEntries)
 
             val completedAt = formatNowRfc3339()
             targetRepository.updateTarget(targetId) {
                 it.copy(
                     dayOneModeCompleted = true,
+                    usesLocalBaseline = true,
+                    baselineEntryCount = baselineEntries.size,
                     lastSyncAt = completedAt,
                     lastError = null,
                 )
@@ -272,17 +277,16 @@ class SyncEngine(
             setProgress(
                 targetId = targetId,
                 phase = SyncPhase.COMPLETED,
-                currentIndex = candidates.size,
-                totalCount = candidates.size,
+                currentIndex = baselineEntries.size,
+                totalCount = baselineEntries.size,
                 message = "Baseline completed",
             )
             SyncResult.Success(
                 SyncSummary(
                     targetId = targetId,
-                    scannedCount = candidates.size,
-                    baselineRecordedCount = recordedTotal,
-                    baselineAlreadyExistedCount = alreadyExistedTotal,
-                    endpointUsed = baseUrl,
+                    scannedCount = indexEntries.size,
+                    baselineRecordedCount = baselineEntries.size,
+                    endpointUsed = null,
                     completedAt = completedAt,
                 ),
             )
@@ -294,6 +298,70 @@ class SyncEngine(
             setProgress(targetId, SyncPhase.FAILED, message = msg)
             SyncResult.Failure(msg, cause = e)
         }
+    }
+
+    private fun loadValidatedBaselineLocked(target: Target): List<LocalBaselineEntry> {
+        val loaded = localBaselineStore.load(target.id)
+        if (target.baselineEntryCount > 0) {
+            if (loaded == null) {
+                throw LocalBaselineException("Local baseline file is missing")
+            }
+            if (loaded.size < target.baselineEntryCount) {
+                throw LocalBaselineException(
+                    "Local baseline is incomplete: expected at least ${target.baselineEntryCount}, found ${loaded.size}",
+                )
+            }
+            return loaded
+        }
+        return loaded ?: emptyList()
+    }
+
+    private fun toUniqueBaselineEntries(entries: List<MediaIndexEntry>): List<LocalBaselineEntry> {
+        val result = ArrayList<LocalBaselineEntry>(entries.size)
+        val seen = HashSet<LocalBaselineEntry>(entries.size)
+        for (entry in entries) {
+            if (entry.sizeBytes <= 0L) continue
+            val normalized = LocalBaselineEntry(
+                relativeFolder = MediaPairingEngine.normalizeRelativeFolder(entry.relativeFolder),
+                displayName = entry.filename.trim(),
+                uriString = entry.file.uriString.trim(),
+                sizeBytes = entry.sizeBytes,
+                dateModifiedSeconds = entry.dateModifiedSeconds.coerceAtLeast(0L),
+            )
+            if (seen.add(normalized)) {
+                result.add(normalized)
+            }
+        }
+        return result
+    }
+
+    private fun mergeUniqueBaselineEntries(
+        existing: List<LocalBaselineEntry>,
+        added: List<LocalBaselineEntry>,
+    ): List<LocalBaselineEntry> {
+        val result = ArrayList<LocalBaselineEntry>(existing.size + added.size)
+        val seen = HashSet<LocalBaselineEntry>(existing.size + added.size)
+        for (entry in existing) {
+            val normalized = entry.copy(
+                relativeFolder = MediaPairingEngine.normalizeRelativeFolder(entry.relativeFolder),
+                displayName = entry.displayName.trim(),
+                uriString = entry.uriString.trim(),
+            )
+            if (seen.add(normalized)) {
+                result.add(normalized)
+            }
+        }
+        for (entry in added) {
+            val normalized = entry.copy(
+                relativeFolder = MediaPairingEngine.normalizeRelativeFolder(entry.relativeFolder),
+                displayName = entry.displayName.trim(),
+                uriString = entry.uriString.trim(),
+            )
+            if (seen.add(normalized)) {
+                result.add(normalized)
+            }
+        }
+        return result
     }
 
     private suspend fun syncTargetLocked(targetId: String): SyncResult {
@@ -309,11 +377,28 @@ class SyncEngine(
                 return SyncResult.Failure(msg)
             }
 
+            // Fail-Closed: validate local baseline before probing network or uploading anything.
+            val localBaseline = if (target.usesLocalBaseline) {
+                loadValidatedBaselineLocked(target)
+            } else {
+                null
+            }
+
             setProgress(targetId, SyncPhase.PROBING, message = "Connecting to receiver")
             val baseUrl = endpointResolver.resolveReachableBaseUrl(target)
 
             setProgress(targetId, SyncPhase.SCANNING, message = "Scanning selected folders")
-            val candidates = mediaScanner.scanCandidates(target.selectedFolders, target.skipRawDng)
+            val candidates = if (localBaseline != null) {
+                val indexEntries = mediaScanner.scanIndex(target.selectedFolders, target.skipRawDng)
+                val remaining = MediaPairingEngine.pruneWithLocalBaseline(indexEntries, localBaseline)
+                if (remaining.isEmpty()) {
+                    emptyList()
+                } else {
+                    mediaScanner.probeAndPair(remaining, target.selectedFolders, target.skipRawDng)
+                }
+            } else {
+                mediaScanner.scanCandidates(target.selectedFolders, target.skipRawDng)
+            }
             if (candidates.isEmpty()) {
                 val completedAt = formatNowRfc3339()
                 targetRepository.updateTarget(targetId) {
