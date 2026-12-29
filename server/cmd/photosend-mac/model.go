@@ -2,7 +2,7 @@ package main
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"strings"
 	"sync"
 	"time"
@@ -10,14 +10,34 @@ import (
 	"github.com/badships/photosend/server/internal/core"
 	"github.com/badships/photosend/server/internal/protocol"
 	"github.com/badships/photosend/server/internal/store"
+	"github.com/badships/photosend/server/native/applephotos"
 	"github.com/egoist/mygo/ui"
 )
 
 const (
 	recentRecordsLimit = 20
 
-	destIndexApplePhotos = 0
-	destIndexLocalFolder = 1
+	onboardingStepDestination = 1
+	onboardingStepPair        = 2
+
+	defaultTempFallbackMessage = "Apple 照片当前不可用，已暂用本地文件夹接收（不会覆写您的默认偏好）"
+)
+
+type panelRoute int
+
+const (
+	routeHome panelRoute = iota
+	routePairDevice
+	routeSettings
+)
+
+type destEditMode int
+
+const (
+	destEditNone destEditMode = iota
+	destEditToLocalFolder
+	destEditToApplePhotos
+	destEditLocalFolderPath
 )
 
 // receiverBackend abstracts the receiver core engine and desktop services so
@@ -34,6 +54,9 @@ type receiverBackend interface {
 	RotatePairingToken() (string, error)
 	SetDestination(kind protocol.DestinationKind, localDir string, deviceSubdirs bool) error
 	ActiveDestination() protocol.DestinationKind
+	CheckPhotosAuthorization(ctx context.Context) (applephotos.AuthorizationStatus, error)
+	RequestPhotosAuthorization(ctx context.Context) (applephotos.AuthorizationStatus, error)
+	OpenInFinder(path string) error
 	Subscribe(fn func(core.Event)) func()
 
 	SaveConfig(cfg persistedConfig) error
@@ -52,7 +75,6 @@ type stateSnapshot struct {
 type panelModel struct {
 	backend     receiverBackend
 	detectedLAN string
-	initDestErr string
 
 	// runAsync runs blocking work off the main thread in production and can be
 	// overridden to run synchronously in deterministic unit tests.
@@ -63,11 +85,25 @@ type panelModel struct {
 
 	genMu      sync.Mutex
 	refreshGen uint64
+	authGen    uint64
 
 	// UI signals (read/written on main thread only).
-	listenAddr         *ui.Signal[string]
+	route               *ui.Signal[panelRoute]
+	onboardingStep      *ui.Signal[int]
+	advancedNetExpanded *ui.Signal[bool]
+
+	preferredDest     *ui.Signal[protocol.DestinationKind]
+	activeDest        *ui.Signal[protocol.DestinationKind]
+	fallbackReason    *ui.Signal[string]
+	destEditMode      *ui.Signal[destEditMode]
+	pendingFolderPath *ui.Signal[string]
+	destActionErr     *ui.Signal[string]
+
+	photosAuthStatus  *ui.Signal[applephotos.AuthorizationStatus]
+	photosAuthErr     *ui.Signal[string]
+	photosAuthLoading *ui.Signal[bool]
+
 	todayCount         *ui.Signal[int]
-	destIndex          *ui.Signal[int]
 	localFolderPath    *ui.Signal[string]
 	deviceSubdirs      *ui.Signal[bool]
 	lanHostDraft       *ui.Signal[string]
@@ -87,6 +123,9 @@ func newPanelModel(backend receiverBackend, cfg persistedConfig, detectedLAN, in
 	if strings.TrimSpace(detectedLAN) == "" {
 		detectedLAN = defaultFallbackLANHost
 	}
+	if cfg.Destination == "" {
+		cfg.Destination = protocol.DestinationApplePhotos
+	}
 	activeDest := backend.ActiveDestination()
 	effectiveLAN := cfg.LANHost
 	if effectiveLAN == "" {
@@ -94,44 +133,116 @@ func newPanelModel(backend receiverBackend, cfg persistedConfig, detectedLAN, in
 	}
 
 	m := &panelModel{
-		backend:            backend,
-		detectedLAN:        detectedLAN,
-		initDestErr:        initDestErr,
-		runAsync:           func(fn func()) { go fn() },
-		cfg:                cfg,
-		listenAddr:         ui.NewSignal(backend.ListenDisplayAddr()),
-		todayCount:         ui.NewSignal(0),
-		destIndex:          ui.NewSignal(destKindToIndex(activeDest)),
-		localFolderPath:    ui.NewSignal(cfg.LocalFolderPath),
-		deviceSubdirs:      ui.NewSignal(cfg.DeviceSubdirs),
-		lanHostDraft:       ui.NewSignal(cfg.LANHost),
-		tailscaleHostDraft: ui.NewSignal(cfg.TailscaleHost),
-		effectiveLANHost:   ui.NewSignal(effectiveLAN),
-		pairingJSON:        ui.NewSignal(""),
-		qrImage:            ui.NewSignal[ui.ImageSource](nil),
-		devices:            ui.NewSignalFunc([]store.Device{}, equalDeviceSlices),
-		records:            ui.NewSignalFunc([]store.SyncRecord{}, equalRecordSlices),
-		retryingID:         ui.NewSignal(""),
-		errorMsg:           ui.NewSignal(initDestErr),
-		noticeMsg:          ui.NewSignal(""),
-		openAtLogin:        ui.NewSignal(false),
+		backend:             backend,
+		detectedLAN:         detectedLAN,
+		runAsync:            func(fn func()) { go fn() },
+		cfg:                 cfg,
+		route:               ui.NewSignal(routeHome),
+		onboardingStep:      ui.NewSignal(onboardingStepDestination),
+		advancedNetExpanded: ui.NewSignal(false),
+		preferredDest:       ui.NewSignal(cfg.Destination),
+		activeDest:          ui.NewSignal(activeDest),
+		fallbackReason:      ui.NewSignal(initDestErr),
+		destEditMode:        ui.NewSignal(destEditNone),
+		pendingFolderPath:   ui.NewSignal(resolveFolderDraft(cfg.LocalFolderPath)),
+		destActionErr:       ui.NewSignal(""),
+		photosAuthStatus:    ui.NewSignal[applephotos.AuthorizationStatus](""),
+		photosAuthErr:       ui.NewSignal(""),
+		photosAuthLoading:   ui.NewSignal(false),
+		todayCount:          ui.NewSignal(0),
+		localFolderPath:     ui.NewSignal(cfg.LocalFolderPath),
+		deviceSubdirs:       ui.NewSignal(cfg.DeviceSubdirs),
+		lanHostDraft:        ui.NewSignal(cfg.LANHost),
+		tailscaleHostDraft:  ui.NewSignal(cfg.TailscaleHost),
+		effectiveLANHost:    ui.NewSignal(effectiveLAN),
+		pairingJSON:         ui.NewSignal(""),
+		qrImage:             ui.NewSignal[ui.ImageSource](nil),
+		devices:             ui.NewSignalFunc([]store.Device{}, equalDeviceSlices),
+		records:             ui.NewSignalFunc([]store.SyncRecord{}, equalRecordSlices),
+		retryingID:          ui.NewSignal(""),
+		errorMsg:            ui.NewSignal(""),
+		noticeMsg:           ui.NewSignal(""),
+		openAtLogin:         ui.NewSignal(false),
 	}
 	m.rebuildPairingQRSync()
 	return m
 }
 
-func destKindToIndex(kind protocol.DestinationKind) int {
+func destinationLabel(kind protocol.DestinationKind) string {
 	if kind == protocol.DestinationLocalFolder {
-		return destIndexLocalFolder
+		return "本地文件夹"
 	}
-	return destIndexApplePhotos
+	return "Apple 照片"
 }
 
-func indexToDestKind(idx int) protocol.DestinationKind {
-	if idx == destIndexLocalFolder {
-		return protocol.DestinationLocalFolder
+func destinationDescription(kind protocol.DestinationKind) string {
+	if kind == protocol.DestinationLocalFolder {
+		return "将照片和视频保存为本机可见目录中的文件"
 	}
-	return protocol.DestinationApplePhotos
+	return "自动导入系统照片图库并同步至 iCloud"
+}
+
+func mediaTypeLabel(mt protocol.MediaType) string {
+	switch mt {
+	case protocol.MediaTypePhoto:
+		return "照片"
+	case protocol.MediaTypeVideo:
+		return "视频"
+	case protocol.MediaTypeMotionPhoto:
+		return "动态照片"
+	case protocol.MediaTypeLivePhotoPair:
+		return "实况照片"
+	default:
+		return string(mt)
+	}
+}
+
+func formatPhotosAuthErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, errors.ErrUnsupported) {
+		return "当前环境不支持"
+	}
+	return "检测照片权限失败：" + err.Error()
+}
+
+func photosAuthStatusText(status applephotos.AuthorizationStatus, errText string, loading bool) string {
+	if errText != "" {
+		return errText
+	}
+	if loading && status == "" {
+		return "检测中…"
+	}
+	switch status {
+	case applephotos.AuthorizationStatusAuthorized:
+		return "已授权"
+	case applephotos.AuthorizationStatusLimited:
+		return "部分照片权限可用"
+	case applephotos.AuthorizationStatusNotDetermined:
+		return "未授权"
+	case applephotos.AuthorizationStatusDenied:
+		return "已拒绝"
+	case applephotos.AuthorizationStatusRestricted:
+		return "受系统限制"
+	default:
+		return "未检测"
+	}
+}
+
+func isPhotosAuthReady(status applephotos.AuthorizationStatus, errText string) bool {
+	if errText != "" {
+		return false
+	}
+	return status == applephotos.AuthorizationStatusAuthorized ||
+		status == applephotos.AuthorizationStatusLimited
+}
+
+func resolveFolderDraft(configured string) string {
+	if trimmed := strings.TrimSpace(configured); trimmed != "" {
+		return trimmed
+	}
+	return defaultLocalFolderPath("")
 }
 
 func equalDeviceSlices(a, b []store.Device) bool {
@@ -162,6 +273,7 @@ func equalRecordSlices(a, b []store.SyncRecord) bool {
 		if a[i].ID != b[i].ID ||
 			a[i].Filename != b[i].Filename ||
 			a[i].DeviceName != b[i].DeviceName ||
+			a[i].MediaType != b[i].MediaType ||
 			a[i].Status != b[i].Status ||
 			a[i].Destination != b[i].Destination ||
 			a[i].DegradedStatic != b[i].DegradedStatic ||
@@ -210,20 +322,50 @@ func (m *panelModel) isLatestRefreshGen(gen uint64) bool {
 	return gen == latest
 }
 
-// attach binds the model to the active UI context, loads initial state, and
-// subscribes to receiver engine events. Unsubscribes automatically on cleanup.
-func (m *panelModel) attach(c *ui.Context) {
-	m.refresh(c)
+func (m *panelModel) nextAuthGen() uint64 {
+	m.genMu.Lock()
+	m.authGen++
+	gen := m.authGen
+	m.genMu.Unlock()
+	return gen
+}
 
-	unsub := m.backend.Subscribe(func(core.Event) {
+func (m *panelModel) isLatestAuthGen(gen uint64) bool {
+	m.genMu.Lock()
+	latest := m.authGen
+	m.genMu.Unlock()
+	return gen == latest
+}
+
+// isTempFallback reports whether runtime active destination is local_folder
+// while the user's persisted preference remains apple_photos. Read inside reactive closures.
+func (m *panelModel) isTempFallback() bool {
+	return m.preferredDest.Get() == protocol.DestinationApplePhotos &&
+		m.activeDest.Get() == protocol.DestinationLocalFolder
+}
+
+func (m *panelModel) tempFallbackText() string {
+	if reason := strings.TrimSpace(m.fallbackReason.Get()); reason != "" {
+		return reason
+	}
+	return defaultTempFallbackMessage
+}
+
+// attach binds the model to the active UI context, loads initial state,
+// checks Photos authorization, and subscribes to receiver engine events.
+func (m *panelModel) attach(c *ui.Context) {
+	m.refresh(c, false)
+	m.checkPhotosAuth(c)
+
+	unsub := m.backend.Subscribe(func(ev core.Event) {
 		c.Post(func() {
-			m.refresh(c)
+			m.refresh(c, ev.Type == core.EventDevicePaired)
 		})
 	})
 	ui.OnCleanup(unsub)
 }
 
-func (m *panelModel) refresh(c *ui.Context) {
+func (m *panelModel) refresh(c *ui.Context, pairedEvent bool) {
 	gen := m.nextRefreshGen()
 	m.runAsync(func() {
 		ctx := context.Background()
@@ -251,15 +393,86 @@ func (m *panelModel) refresh(c *ui.Context) {
 				return
 			}
 			cfg := m.snapshotConfig()
+			prevCount := len(m.devices.Peek())
 			m.todayCount.Set(snap.todayCount)
 			m.devices.Set(snap.devices)
 			m.records.Set(snap.records)
-			m.destIndex.Set(destKindToIndex(m.backend.ActiveDestination()))
+			// Never overwrite persisted preferredDest with runtime ActiveDestination().
+			m.preferredDest.Set(cfg.Destination)
+			m.activeDest.Set(m.backend.ActiveDestination())
 			m.localFolderPath.Set(cfg.LocalFolderPath)
 			m.deviceSubdirs.Set(cfg.DeviceSubdirs)
 			m.openAtLogin.Set(m.backend.OpenAtLogin())
 			if len(errs) > 0 {
 				m.setError("刷新状态失败：" + strings.Join(errs, "；"))
+			}
+
+			newCount := len(snap.devices)
+			route := m.route.Peek()
+			if route == routePairDevice && (pairedEvent || (prevCount == 0 && newCount > 0)) && newCount > 0 {
+				m.route.Set(routeHome)
+				m.destEditMode.Set(destEditNone)
+				m.destActionErr.Set("")
+				m.advancedNetExpanded.Set(false)
+				m.errorMsg.Set("")
+				m.showNotice(c, "配对成功")
+			} else if route == routeHome && prevCount == 0 && newCount > 0 {
+				m.destEditMode.Set(destEditNone)
+				m.destActionErr.Set("")
+				m.onboardingStep.Set(onboardingStepDestination)
+				if pairedEvent {
+					m.errorMsg.Set("")
+					m.showNotice(c, "配对成功")
+				}
+			}
+		})
+	})
+}
+
+func (m *panelModel) checkPhotosAuth(c *ui.Context) {
+	gen := m.nextAuthGen()
+	m.photosAuthLoading.Set(true)
+	m.runAsync(func() {
+		status, err := m.backend.CheckPhotosAuthorization(context.Background())
+		c.Post(func() {
+			if !m.isLatestAuthGen(gen) {
+				return
+			}
+			m.photosAuthLoading.Set(false)
+			if err != nil {
+				m.photosAuthStatus.Set("")
+				m.photosAuthErr.Set(formatPhotosAuthErr(err))
+				return
+			}
+			m.photosAuthErr.Set("")
+			m.photosAuthStatus.Set(status)
+			if isPhotosAuthReady(status, "") {
+				m.destActionErr.Set("")
+			}
+		})
+	})
+}
+
+func (m *panelModel) requestPhotosAuth(c *ui.Context) {
+	gen := m.nextAuthGen()
+	m.photosAuthLoading.Set(true)
+	m.destActionErr.Set("")
+	m.runAsync(func() {
+		status, err := m.backend.RequestPhotosAuthorization(context.Background())
+		c.Post(func() {
+			if !m.isLatestAuthGen(gen) {
+				return
+			}
+			m.photosAuthLoading.Set(false)
+			if err != nil {
+				m.photosAuthStatus.Set("")
+				m.photosAuthErr.Set(formatPhotosAuthErr(err))
+				return
+			}
+			m.photosAuthErr.Set("")
+			m.photosAuthStatus.Set(status)
+			if isPhotosAuthReady(status, "") {
+				m.destActionErr.Set("")
 			}
 		})
 	})
@@ -291,48 +504,84 @@ func (m *panelModel) rebuildPairingQRSync() {
 	m.qrImage.Set(img)
 }
 
-func (m *panelModel) setDestination(kind protocol.DestinationKind) {
-	cfg := m.snapshotConfig()
-	if err := m.backend.SetDestination(kind, cfg.LocalFolderPath, cfg.DeviceSubdirs); err != nil {
-		m.setError(fmt.Sprintf("切换保存位置失败：%v", err))
-		m.destIndex.Set(destKindToIndex(m.backend.ActiveDestination()))
-		return
-	}
-	cfg.Destination = kind
-	if err := m.backend.SaveConfig(cfg); err != nil {
-		m.setError("保存配置失败：" + err.Error())
-	} else {
-		m.errorMsg.Set("")
-	}
-	m.setConfig(cfg)
-	m.destIndex.Set(destKindToIndex(kind))
+func (m *panelModel) openPairDevice() {
+	m.destEditMode.Set(destEditNone)
+	m.destActionErr.Set("")
+	m.advancedNetExpanded.Set(false)
+	m.route.Set(routePairDevice)
 }
 
-func (m *panelModel) toggleDeviceSubdirs() {
-	enabled := m.deviceSubdirs.Peek()
-	cfg := m.snapshotConfig()
-	prev := cfg.DeviceSubdirs
-	if err := m.backend.SetDestination(m.backend.ActiveDestination(), cfg.LocalFolderPath, enabled); err != nil {
-		m.setError("更新目录结构失败：" + err.Error())
-		m.deviceSubdirs.Set(prev)
-		return
-	}
-	cfg.DeviceSubdirs = enabled
-	if err := m.backend.SaveConfig(cfg); err != nil {
-		m.setError("保存配置失败：" + err.Error())
-	} else {
-		m.errorMsg.Set("")
-	}
-	m.setConfig(cfg)
+func (m *panelModel) openSettings() {
+	m.destEditMode.Set(destEditNone)
+	m.destActionErr.Set("")
+	m.route.Set(routeSettings)
 }
 
-func (m *panelModel) chooseLocalFolder(c *ui.Context) {
-	defaultPath := m.localFolderPath.Peek()
+func (m *panelModel) goHome(c *ui.Context) {
+	m.destEditMode.Set(destEditNone)
+	m.destActionErr.Set("")
+	m.advancedNetExpanded.Set(false)
+	m.route.Set(routeHome)
+	if len(m.devices.Peek()) == 0 {
+		m.onboardingStep.Set(onboardingStepDestination)
+		m.checkPhotosAuth(c)
+	}
+}
+
+func (m *panelModel) goOnboardingStep(c *ui.Context, step int) {
+	m.destEditMode.Set(destEditNone)
+	m.destActionErr.Set("")
+	m.onboardingStep.Set(step)
+	if step == onboardingStepDestination {
+		m.checkPhotosAuth(c)
+	}
+	if step == onboardingStepPair {
+		m.advancedNetExpanded.Set(false)
+	}
+}
+
+func (m *panelModel) beginEditToLocalFolder() {
+	cfg := m.snapshotConfig()
+	m.pendingFolderPath.Set(resolveFolderDraft(cfg.LocalFolderPath))
+	m.destActionErr.Set("")
+	m.destEditMode.Set(destEditToLocalFolder)
+}
+
+func (m *panelModel) beginEditLocalFolderPath() {
+	cfg := m.snapshotConfig()
+	m.pendingFolderPath.Set(resolveFolderDraft(cfg.LocalFolderPath))
+	m.destActionErr.Set("")
+	m.destEditMode.Set(destEditLocalFolderPath)
+}
+
+func (m *panelModel) beginEditToApplePhotos(c *ui.Context) {
+	m.destActionErr.Set("")
+	m.destEditMode.Set(destEditToApplePhotos)
+	m.checkPhotosAuth(c)
+}
+
+func (m *panelModel) beginChangeDestination(c *ui.Context) {
+	if m.snapshotConfig().Destination == protocol.DestinationApplePhotos {
+		m.beginEditToLocalFolder()
+		return
+	}
+	m.beginEditToApplePhotos(c)
+}
+
+func (m *panelModel) cancelDestEdit() {
+	cfg := m.snapshotConfig()
+	m.pendingFolderPath.Set(resolveFolderDraft(cfg.LocalFolderPath))
+	m.destActionErr.Set("")
+	m.destEditMode.Set(destEditNone)
+}
+
+func (m *panelModel) chooseFolderDraft(c *ui.Context) {
+	defaultPath := m.pendingFolderPath.Peek()
 	m.runAsync(func() {
 		chosen, err := m.backend.ChooseFolder(defaultPath)
 		if err != nil {
 			c.Post(func() {
-				m.setError("选择文件夹失败：" + err.Error())
+				m.destActionErr.Set("选择文件夹失败：" + err.Error())
 			})
 			return
 		}
@@ -340,31 +589,139 @@ func (m *panelModel) chooseLocalFolder(c *ui.Context) {
 		if chosen == "" {
 			return
 		}
-
-		// Apply destination switch and persist config even if the popover
-		// closed while the system folder picker was open.
-		cfg := m.snapshotConfig()
-		if err := m.backend.SetDestination(protocol.DestinationLocalFolder, chosen, cfg.DeviceSubdirs); err != nil {
-			c.Post(func() {
-				m.setError("切换本地文件夹失败：" + err.Error())
-			})
-			return
-		}
-		cfg.Destination = protocol.DestinationLocalFolder
-		cfg.LocalFolderPath = chosen
-		saveErr := m.backend.SaveConfig(cfg)
-		m.setConfig(cfg)
-
+		// Only update draft; do not call SetDestination or SaveConfig until confirmed.
 		c.Post(func() {
-			if saveErr != nil {
-				m.setError("保存配置失败：" + saveErr.Error())
-			} else {
-				m.errorMsg.Set("")
-			}
-			m.localFolderPath.Set(chosen)
-			m.destIndex.Set(destIndexLocalFolder)
+			m.destActionErr.Set("")
+			m.pendingFolderPath.Set(chosen)
 		})
 	})
+}
+
+func (m *panelModel) confirmLocalFolder(c *ui.Context, pathOnly bool) {
+	chosen := strings.TrimSpace(m.pendingFolderPath.Peek())
+	if chosen == "" {
+		m.destActionErr.Set("请先选择有效的本地文件夹")
+		return
+	}
+	cfg := m.snapshotConfig()
+	prevActive := m.backend.ActiveDestination()
+	prevLocalDir := cfg.LocalFolderPath
+	prevSubdirs := cfg.DeviceSubdirs
+	if err := m.backend.SetDestination(protocol.DestinationLocalFolder, chosen, cfg.DeviceSubdirs); err != nil {
+		m.destActionErr.Set("切换本地文件夹失败：" + err.Error())
+		m.activeDest.Set(m.backend.ActiveDestination())
+		return
+	}
+	cfg.Destination = protocol.DestinationLocalFolder
+	cfg.LocalFolderPath = chosen
+	if err := m.backend.SaveConfig(cfg); err != nil {
+		_ = m.backend.SetDestination(prevActive, prevLocalDir, prevSubdirs)
+		m.activeDest.Set(m.backend.ActiveDestination())
+		m.destActionErr.Set("保存配置失败：" + err.Error())
+		return
+	}
+	m.setConfig(cfg)
+	m.preferredDest.Set(protocol.DestinationLocalFolder)
+	m.activeDest.Set(protocol.DestinationLocalFolder)
+	m.localFolderPath.Set(chosen)
+	m.pendingFolderPath.Set(chosen)
+	m.fallbackReason.Set("")
+	m.destActionErr.Set("")
+	m.destEditMode.Set(destEditNone)
+	m.errorMsg.Set("")
+	if pathOnly {
+		m.showNotice(c, "已更改本地文件夹目录")
+	} else {
+		m.showNotice(c, "已切换为本地文件夹")
+	}
+}
+
+func (m *panelModel) confirmApplePhotos(c *ui.Context) {
+	authErr := m.photosAuthErr.Peek()
+	authStatus := m.photosAuthStatus.Peek()
+	if authErr != "" {
+		m.destActionErr.Set("无法切换为 Apple 照片：" + authErr)
+		return
+	}
+	switch authStatus {
+	case applephotos.AuthorizationStatusAuthorized, applephotos.AuthorizationStatusLimited:
+		// Ready to switch.
+	case applephotos.AuthorizationStatusNotDetermined:
+		m.destActionErr.Set("请先点击「请求照片权限」并完成授权")
+		return
+	case applephotos.AuthorizationStatusDenied, applephotos.AuthorizationStatusRestricted:
+		m.destActionErr.Set("未获得照片权限，请在「系统设置 → 隐私与安全性 → 照片」中授权后重新检测")
+		return
+	default:
+		m.destActionErr.Set("照片权限尚未就绪，请先重新检测权限")
+		return
+	}
+
+	cfg := m.snapshotConfig()
+	prevActive := m.backend.ActiveDestination()
+	prevLocalDir := cfg.LocalFolderPath
+	prevSubdirs := cfg.DeviceSubdirs
+	if err := m.backend.SetDestination(protocol.DestinationApplePhotos, cfg.LocalFolderPath, cfg.DeviceSubdirs); err != nil {
+		m.destActionErr.Set("切换为 Apple 照片失败：" + err.Error())
+		m.activeDest.Set(m.backend.ActiveDestination())
+		return
+	}
+	cfg.Destination = protocol.DestinationApplePhotos
+	if err := m.backend.SaveConfig(cfg); err != nil {
+		_ = m.backend.SetDestination(prevActive, prevLocalDir, prevSubdirs)
+		m.activeDest.Set(m.backend.ActiveDestination())
+		m.destActionErr.Set("保存配置失败：" + err.Error())
+		return
+	}
+	m.setConfig(cfg)
+	m.preferredDest.Set(protocol.DestinationApplePhotos)
+	m.activeDest.Set(protocol.DestinationApplePhotos)
+	m.fallbackReason.Set("")
+	m.destActionErr.Set("")
+	m.destEditMode.Set(destEditNone)
+	m.errorMsg.Set("")
+	m.showNotice(c, "已切换为 Apple 照片")
+}
+
+func (m *panelModel) openLocalFolderInFinder(c *ui.Context) {
+	target := strings.TrimSpace(m.localFolderPath.Peek())
+	if target == "" {
+		target = defaultLocalFolderPath("")
+	}
+	m.runAsync(func() {
+		err := m.backend.OpenInFinder(target)
+		c.Post(func() {
+			if err != nil {
+				m.setError("打开访达失败：" + err.Error())
+				return
+			}
+			m.errorMsg.Set("")
+		})
+	})
+}
+
+func (m *panelModel) toggleDeviceSubdirs() {
+	enabled := m.deviceSubdirs.Peek()
+	cfg := m.snapshotConfig()
+	prev := cfg.DeviceSubdirs
+	prevActive := m.backend.ActiveDestination()
+	prevLocalDir := cfg.LocalFolderPath
+	// Preserve cfg.Destination so temporary fallback never overwrites user preference.
+	if err := m.backend.SetDestination(prevActive, prevLocalDir, enabled); err != nil {
+		m.setError("更新目录结构失败：" + err.Error())
+		m.deviceSubdirs.Set(prev)
+		return
+	}
+	cfg.DeviceSubdirs = enabled
+	if err := m.backend.SaveConfig(cfg); err != nil {
+		_ = m.backend.SetDestination(prevActive, prevLocalDir, prev)
+		m.activeDest.Set(m.backend.ActiveDestination())
+		m.setError("保存配置失败：" + err.Error())
+		m.deviceSubdirs.Set(prev)
+		return
+	}
+	m.errorMsg.Set("")
+	m.setConfig(cfg)
 }
 
 func (m *panelModel) applyHosts(c *ui.Context) {
@@ -427,7 +784,7 @@ func (m *panelModel) revokeDevice(c *ui.Context, deviceID string) {
 			}
 			m.errorMsg.Set("")
 			m.showNotice(c, "已吊销设备")
-			m.refresh(c)
+			m.refresh(c, false)
 		})
 	})
 }
@@ -447,7 +804,7 @@ func (m *panelModel) retryRecord(c *ui.Context, recordID string) {
 				m.errorMsg.Set("")
 				m.showNotice(c, "重试成功")
 			}
-			m.refresh(c)
+			m.refresh(c, false)
 		})
 	})
 }
