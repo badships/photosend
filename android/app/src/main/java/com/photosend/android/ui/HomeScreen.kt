@@ -50,6 +50,11 @@ import androidx.compose.ui.unit.dp
 import com.photosend.android.model.SyncPhase
 import com.photosend.android.model.SyncProgress
 import com.photosend.android.model.Target
+import java.time.OffsetDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.format.DateTimeParseException
+import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -334,7 +339,7 @@ private fun TargetCard(
             Spacer(modifier = Modifier.height(8.dp))
             if (target.lastSyncAt != null) {
                 Text(
-                    text = "最近同步：${target.lastSyncAt}（${target.lastSyncedCount} 项）",
+                    text = "最近同步：${formatSyncTimestamp(target.lastSyncAt)}（${target.lastSyncedCount} 项）",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -464,4 +469,22 @@ internal fun syncPhaseLabel(phase: SyncPhase): String = when (phase) {
     SyncPhase.UPLOADING -> "上传中"
     SyncPhase.COMPLETED -> "已完成"
     SyncPhase.FAILED -> "同步失败"
+}
+
+private val SYNC_TIME_FORMATTER: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("MM-dd HH:mm", Locale.ROOT)
+
+internal fun formatSyncTimestamp(
+    raw: String,
+    zoneId: ZoneId = ZoneId.systemDefault(),
+): String {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return ""
+    return try {
+        OffsetDateTime.parse(trimmed)
+            .atZoneSameInstant(zoneId)
+            .format(SYNC_TIME_FORMATTER)
+    } catch (e: DateTimeParseException) {
+        trimmed
+    }
 }
