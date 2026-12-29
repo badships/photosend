@@ -19,6 +19,7 @@ import (
 	"github.com/badships/photosend/server/internal/sink"
 	"github.com/badships/photosend/server/internal/staging"
 	"github.com/badships/photosend/server/internal/store"
+	"github.com/badships/photosend/server/native/applephotos"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 )
@@ -83,6 +84,18 @@ func (b *liveBackend) SetDestination(kind protocol.DestinationKind, localDir str
 
 func (b *liveBackend) ActiveDestination() protocol.DestinationKind {
 	return b.engine.DestinationKind()
+}
+
+func (b *liveBackend) CheckPhotosAuthorization(ctx context.Context) (applephotos.AuthorizationStatus, error) {
+	return sink.CheckApplePhotosAuthorization(ctx)
+}
+
+func (b *liveBackend) RequestPhotosAuthorization(ctx context.Context) (applephotos.AuthorizationStatus, error) {
+	return sink.RequestApplePhotosAuthorization(ctx)
+}
+
+func (b *liveBackend) OpenInFinder(path string) error {
+	return openInFinder(path)
 }
 
 func (b *liveBackend) Subscribe(fn func(core.Event)) func() {

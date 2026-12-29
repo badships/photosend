@@ -27,6 +27,9 @@ const (
 	envName    = "PHOTOSEND_NAME"
 )
 
+// userHomeDir allows unit tests to cover home resolution success and fallback.
+var userHomeDir = os.UserHomeDir
+
 // rfc1918Priority lists private IPv4 ranges in strict preference order:
 // 192.168.0.0/16 > 10.0.0.0/8 > 172.16.0.0/12.
 var rfc1918Priority = []netip.Prefix{
@@ -54,7 +57,7 @@ type persistedConfig struct {
 }
 
 func defaultDataDir() string {
-	home, err := os.UserHomeDir()
+	home, err := userHomeDir()
 	if err == nil && home != "" {
 		if runtime.GOOS == "darwin" {
 			return filepath.Join(home, "Library", "Application Support", "PhotoSend")
@@ -68,6 +71,13 @@ func defaultDataDir() string {
 }
 
 func defaultLocalFolderPath(dataDir string) string {
+	home, err := userHomeDir()
+	if err == nil {
+		home = strings.TrimSpace(home)
+		if home != "" {
+			return filepath.Join(home, "Pictures", "PhotoSend")
+		}
+	}
 	return filepath.Join(dataDir, "photos")
 }
 
