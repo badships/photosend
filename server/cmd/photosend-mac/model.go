@@ -431,6 +431,8 @@ func (m *panelModel) refresh(c *ui.Context, pairedEvent bool) {
 
 func (m *panelModel) checkPhotosAuth(c *ui.Context) {
 	gen := m.nextAuthGen()
+	m.photosAuthStatus.Set("")
+	m.photosAuthErr.Set("")
 	m.photosAuthLoading.Set(true)
 	m.runAsync(func() {
 		status, err := m.backend.CheckPhotosAuthorization(context.Background())
@@ -455,6 +457,8 @@ func (m *panelModel) checkPhotosAuth(c *ui.Context) {
 
 func (m *panelModel) requestPhotosAuth(c *ui.Context) {
 	gen := m.nextAuthGen()
+	m.photosAuthStatus.Set("")
+	m.photosAuthErr.Set("")
 	m.photosAuthLoading.Set(true)
 	m.destActionErr.Set("")
 	m.runAsync(func() {
@@ -637,6 +641,10 @@ func (m *panelModel) confirmLocalFolder(c *ui.Context, pathOnly bool) {
 }
 
 func (m *panelModel) confirmApplePhotos(c *ui.Context) {
+	if m.photosAuthLoading.Peek() {
+		m.destActionErr.Set("正在检测照片权限，请稍候完成后再确认")
+		return
+	}
 	authErr := m.photosAuthErr.Peek()
 	authStatus := m.photosAuthStatus.Peek()
 	if authErr != "" {

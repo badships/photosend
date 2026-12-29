@@ -158,6 +158,8 @@ var (
 		s.Wrap(true),
 	)
 	filenameStyle = s.Of(
+		s.Width(s.Fill),
+		s.MinWidth(0),
 		s.FontSize(12),
 		s.FontWeight(s.Medium),
 		s.TextColor(s.Palette.Text),
@@ -506,7 +508,9 @@ func (m *panelModel) onboardingStepOne(c *ui.Context) {
 						ui.Text(m.destActionErr).Style(errorTextStyle).Role(ui.RoleAlert)
 					})
 					ui.Row().Style(wrappedButtonRowStyle).Children(func() {
-						ui.Button("确认改为 Apple 照片").Label("确认改为 Apple 照片").OnClick(func() {
+						ui.Button("确认改为 Apple 照片").Label("确认改为 Apple 照片").Disabled(func() bool {
+							return m.photosAuthLoading.Get()
+						}).OnClick(func() {
 							m.confirmApplePhotos(c)
 						})
 						ui.Button("取消").Label("取消").OnClick(func() {
@@ -618,8 +622,8 @@ func (m *panelModel) recordsSection(c *ui.Context) {
 					)).Children(func() {
 						ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Start)).Children(func() {
 							ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(3)).Children(func() {
+								ui.Text(r.Filename).Style(filenameStyle)
 								ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(5), s.Wrap(true)).Children(func() {
-									ui.Text(r.Filename).Style(filenameStyle, s.Shrink(1))
 									if isFailed {
 										ui.Badge("失败").Style(failedBadgeStyle)
 									} else {
@@ -628,8 +632,6 @@ func (m *panelModel) recordsSection(c *ui.Context) {
 									if r.DegradedStatic {
 										ui.Badge("降级静图").Style(degradedBadgeStyle)
 									}
-								})
-								ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(5), s.Wrap(true)).Children(func() {
 									ui.Badge(destinationLabel(r.Destination)).Style(metaBadgeStyle)
 									ui.Badge(mediaTypeLabel(r.MediaType)).Style(metaBadgeStyle)
 								})
@@ -803,7 +805,9 @@ func (m *panelModel) settingsDestinationSection(c *ui.Context) {
 								ui.Text(m.destActionErr).Style(errorTextStyle).Role(ui.RoleAlert)
 							})
 							ui.Row().Style(wrappedButtonRowStyle).Children(func() {
-								ui.Button("确认切换为 Apple 照片").Label("确认切换为 Apple 照片").OnClick(func() {
+								ui.Button("确认切换为 Apple 照片").Label("确认切换为 Apple 照片").Disabled(func() bool {
+									return m.photosAuthLoading.Get()
+								}).OnClick(func() {
 									m.confirmApplePhotos(c)
 								})
 								ui.Button("取消").Label("取消").OnClick(func() {
@@ -861,7 +865,7 @@ func (m *panelModel) devicesSection(c *ui.Context) {
 					deviceID := d.DeviceID
 					ui.Row().Style(cardRowStyle).Children(func() {
 						ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
-							ui.Text(d.DeviceName).Style(valueTextStyle)
+							ui.Text(d.DeviceName).Style(filenameStyle)
 							ui.Text("最近活跃：" + formatTimestamp(d.LastSeenAt)).Style(mutedStyle)
 						})
 						ui.Button("吊销").Label("吊销 " + d.DeviceName).OnClick(func() {

@@ -1370,3 +1370,204 @@ func TestStartupTempFallbackNeverOverwritesConfig(t *testing.T) {
 		})
 	}
 }
+
+func TestLongFilenameLayoutBoundsNoOverflowOrOverlap(t *testing.T) {
+	now := time.Unix(1_000_000, 0).UTC()
+	failedName := "VERY_LONG_FILENAME_20261230_235959_HDR_BURST_001.heic"
+	importedName := "PXL_20261230_235959123_NIGHT_SIGHT_PORTRAIT_COVER.jpg"
+
+	fb := newFakeBackend()
+	fb.activeDest = protocol.DestinationApplePhotos
+	fb.todayCount = 2
+	fb.devices = []store.Device{
+		{DeviceID: "dev-1", DeviceName: "VERY_LONG_DEVICE_NAME_PIXEL_9_PRO_XL_EDITION", LastSeenAt: now},
+	}
+	fb.records = []store.SyncRecord{
+		{
+			ID:           "rec-1",
+			Filename:     failedName,
+			DeviceName:   "Pixel 9",
+			MediaType:    protocol.MediaTypeLivePhotoPair,
+			Status:       store.RecordStatusFailed,
+			Destination:  protocol.DestinationApplePhotos,
+			ErrorMessage: "导入失败：长错误信息应自动换行而非横向撑爆视口",
+			UpdatedAt:    now,
+		},
+		{
+			ID:          "rec-2",
+			Filename:    importedName,
+			DeviceName:  "Pixel 9",
+			MediaType:   protocol.MediaTypePhoto,
+			Status:      store.RecordStatusImported,
+			Destination: protocol.DestinationLocalFolder,
+			UpdatedAt:   now,
+		},
+	}
+
+	cfg := persistedConfig{
+		Destination:     protocol.DestinationApplePhotos,
+		LocalFolderPath: "/tmp/photosend-dir",
+	}
+	_, tt := newPanelTester(t, fb, cfg, "", now)
+
+	failedRect, ok := tt.Find(failedName)
+	if !ok {
+		t.Fatalf("failed filename element not found, texts=%q", tt.Texts())
+	}
+	retryRect, ok := tt.Find("重试 " + failedName)
+	if !ok {
+		t.Fatalf("retry button not found, texts=%q", tt.Texts())
+	}
+	if right := failedRect.X + failedRect.W; right > float32(flyoutWidth) {
+		t.Errorf("failed filename overflows flyout right edge: rect=%+v right=%.1f > %d", failedRect, right, flyoutWidth)
+	}
+	if inter := failedRect.Intersect(retryRect); !inter.Empty() {
+		t.Errorf("failed filename overlaps retry button: fn=%+v retry=%+v intersect=%+v", failedRect, retryRect, inter)
+	}
+
+	importedRect, ok := tt.Find(importedName)
+	if !ok {
+		t.Fatalf("imported filename element not found, texts=%q", tt.Texts())
+	}
+	if right := importedRect.X + importedRect.W; right > float32(flyoutWidth) {
+		t.Errorf("imported filename overflows flyout right edge: rect=%+v right=%.1f > %d", importedRect, right, flyoutWidth)
+	}
+
+	// Verify long device name in Settings does not overflow or overlap revoke button.
+	if err := tt.Click("设置"); err != nil {
+		t.Fatalf("click 设置: %v", err)
+	}
+	tt.Frame()
+	tt.Scroll(ui.Point{X: 190, Y: 320}, 0, 500)
+	devName := "VERY_LONG_DEVICE_NAME_PIXEL_9_PRO_XL_EDITION"
+	devRect, ok := tt.Find(devName)
+	if !ok {
+		t.Fatalf("device name not found in settings, texts=%q", tt.Texts())
+	}
+	revokeRect, ok := tt.Find("吊销 " + devName)
+	if !ok {
+		t.Fatalf("revoke button not found in settings, texts=%q", tt.Texts())
+	}
+	if right := devRect.X + devRect.W; right > float32(flyoutWidth) {
+		t.Errorf("device name overflows flyout right edge: rect=%+v right=%.1f > %d", devRect, right, flyoutWidth)
+	}
+	if inter := devRect.Intersect(revokeRect); !inter.Empty() {
+		t.Errorf("device name overlaps revoke button: dev=%+v revoke=%+v intersect=%+v", devRect, revokeRect, inter)
+	}
+}
+
+func TestApplePhotosAuthRecheckRaceBlocked(t *testing.T) {
+	now := time.Unix(1_000_000, 0).UTC()
+
+	t.Run("settings switch to Apple Photos blocks stale authorized during recheck", func(t *testing.T) {
+		fb := newFakeBackend()
+		fb.activeDest = protocol.DestinationLocalFolder
+		fb.checkAuthStatus = applephotos.AuthorizationStatusAuthorized
+		fb.devices = []store.Device{
+			{DeviceID: "dev-1", DeviceName: "Pixel 9", LastSeenAt: now},
+		}
+		cfg := persistedConfig{
+			Destination:     protocol.DestinationLocalFolder,
+			LocalFolderPath: "/tmp/photosend-dir",
+		}
+		m, tt := newPanelTester(t, fb, cfg, "", now)
+
+		// Initial attach saw authorized. Now simulate system revoking permission to denied
+		// and holding the recheck async work behind a gate.
+		fb.mu.Lock()
+		fb.checkAuthStatus = applephotos.AuthorizationStatusDenied
+		fb.mu.Unlock()
+
+		var pending []func()
+		m.runAsync = func(fn func()) {
+			pending = append(pending, fn)
+		}
+
+		if err := tt.Click("设置"); err != nil {
+			t.Fatalf("click 设置: %v", err)
+		}
+		tt.Frame()
+		if err := tt.Click("更改…"); err != nil {
+			t.Fatalf("click 更改…: %v", err)
+		}
+		tt.Frame()
+
+		// Recheck is still in flight: stale "已授权" must be cleared and button must not switch.
+		if tt.HasText("照片权限：已授权") {
+			t.Fatalf("stale authorized status must be cleared while rechecking: %q", tt.Texts())
+		}
+		if !tt.HasText("检测中…") {
+			t.Fatalf("expected loading indicator while rechecking: %q", tt.Texts())
+		}
+		_ = tt.Click("确认切换为 Apple 照片")
+		tt.Frame()
+		// Also verify direct model invocation while loading is blocked.
+		m.confirmApplePhotos(nil)
+		tt.Frame()
+
+		if calls := fb.snapshotSetDestCalls(); len(calls) != 0 {
+			t.Fatalf("SetDestination must not be called while auth recheck is pending: %+v", calls)
+		}
+		if fb.ActiveDestination() != protocol.DestinationLocalFolder {
+			t.Fatalf("active destination changed prematurely: %q", fb.ActiveDestination())
+		}
+
+		// Complete pending recheck -> denied.
+		for _, fn := range pending {
+			fn()
+		}
+		tt.Frame()
+		if !tt.HasText("已拒绝") {
+			t.Fatalf("expected denied status after recheck completes: %q", tt.Texts())
+		}
+		if err := tt.Click("确认切换为 Apple 照片"); err != nil {
+			t.Fatalf("click 确认切换为 Apple 照片 after denied: %v", err)
+		}
+		tt.Frame()
+		if calls := fb.snapshotSetDestCalls(); len(calls) != 0 {
+			t.Fatalf("SetDestination must remain blocked after denied recheck: %+v", calls)
+		}
+	})
+
+	t.Run("onboarding switch to Apple Photos blocks stale authorized during recheck", func(t *testing.T) {
+		fb := newFakeBackend()
+		fb.activeDest = protocol.DestinationLocalFolder
+		fb.checkAuthStatus = applephotos.AuthorizationStatusAuthorized
+		cfg := persistedConfig{
+			Destination:     protocol.DestinationLocalFolder,
+			LocalFolderPath: "/tmp/photosend-dir",
+		}
+		m, tt := newPanelTester(t, fb, cfg, "", now)
+
+		fb.mu.Lock()
+		fb.checkAuthStatus = applephotos.AuthorizationStatusDenied
+		fb.mu.Unlock()
+
+		var pending []func()
+		m.runAsync = func(fn func()) {
+			pending = append(pending, fn)
+		}
+
+		if err := tt.Click("改为保存到 Apple 照片"); err != nil {
+			t.Fatalf("click 改为保存到 Apple 照片: %v", err)
+		}
+		tt.Frame()
+
+		if !tt.HasText("检测中…") {
+			t.Fatalf("expected loading indicator on onboarding recheck: %q", tt.Texts())
+		}
+		_ = tt.Click("确认改为 Apple 照片")
+		tt.Frame()
+		if calls := fb.snapshotSetDestCalls(); len(calls) != 0 {
+			t.Fatalf("SetDestination must not be called while onboarding auth recheck is pending: %+v", calls)
+		}
+
+		for _, fn := range pending {
+			fn()
+		}
+		tt.Frame()
+		if !tt.HasText("已拒绝") {
+			t.Fatalf("expected denied after onboarding recheck: %q", tt.Texts())
+		}
+	})
+}
