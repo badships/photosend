@@ -36,7 +36,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -63,18 +62,12 @@ fun HomeScreen(
     onAddTarget: () -> Unit,
     onSyncTarget: (String) -> Unit,
     onSyncAllEligible: () -> Unit,
-    onAutoSyncOnOpen: () -> Unit,
     onOpenSettings: (String) -> Unit,
     onDeleteTarget: (String) -> Unit,
 ) {
     var pendingDeleteTarget by remember { mutableStateOf<Target?>(null) }
 
     val hasEligibleTarget = targets.any { it.dayOneModeCompleted }
-    LaunchedEffect(hasCoreMediaPermissions, hasEligibleTarget) {
-        if (hasCoreMediaPermissions && hasEligibleTarget) {
-            onAutoSyncOnOpen()
-        }
-    }
 
     Scaffold(
         topBar = {

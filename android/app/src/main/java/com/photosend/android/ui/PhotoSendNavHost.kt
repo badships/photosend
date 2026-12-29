@@ -34,6 +34,13 @@ fun PhotoSendNavHost(
     val dayOneState by viewModel.dayOneState.collectAsState()
     val settingsState by viewModel.settingsState.collectAsState()
 
+    val hasEligibleTarget = targets.any { it.dayOneModeCompleted }
+    LaunchedEffect(hasCoreMediaPermissions, hasEligibleTarget) {
+        if (hasCoreMediaPermissions && hasEligibleTarget) {
+            viewModel.onForegroundResumed(hasCoreMediaPermissions = true)
+        }
+    }
+
     NavHost(
         navController = navController,
         startDestination = PhotoSendRoutes.HOME,
@@ -51,7 +58,6 @@ fun PhotoSendNavHost(
                 },
                 onSyncTarget = { targetId -> viewModel.syncTarget(targetId) },
                 onSyncAllEligible = { viewModel.syncAllEligible() },
-                onAutoSyncOnOpen = { viewModel.onAppOpenedWithPermissions() },
                 onOpenSettings = { targetId ->
                     navController.navigate(PhotoSendRoutes.settings(targetId))
                 },

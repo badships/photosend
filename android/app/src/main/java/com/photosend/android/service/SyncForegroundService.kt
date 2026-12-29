@@ -34,7 +34,7 @@ class SyncForegroundService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val queueLock = Any()
-    private val pendingRequests = ArrayDeque<SyncRequest>()
+    private val requestQueue = SyncRequestQueue()
     private var runnerJob: Job? = null
     private var progressJob: Job? = null
     private var activeTargetId: String? = null
@@ -64,7 +64,7 @@ class SyncForegroundService : Service() {
         val request = parseRequest(intent)
         if (request == null) {
             synchronized(queueLock) {
-                if (runnerJob == null && pendingRequests.isEmpty()) {
+                if (runnerJob == null && requestQueue.isEmpty) {
                     finishAndStop(startId)
                 }
             }
@@ -73,8 +73,8 @@ class SyncForegroundService : Service() {
 
         synchronized(queueLock) {
             latestStartId = startId
-            pendingRequests.addLast(request)
-            if (runnerJob == null) {
+            requestQueue.enqueue(request)
+            if (runnerJob == null && !requestQueue.isEmpty) {
                 startProgressObserver(container)
                 runnerJob = serviceScope.launch {
                     drainRequests(container)
@@ -93,66 +93,55 @@ class SyncForegroundService : Service() {
     }
 
     private suspend fun drainRequests(container: AppContainer) {
+        var stopId: Int? = null
         while (true) {
             val next = synchronized(queueLock) {
-                if (pendingRequests.isEmpty()) {
-                    null
-                } else {
-                    pendingRequests.removeFirst()
+                val polled = requestQueue.pollNext()
+                if (polled == null) {
+                    progressJob?.cancel()
+                    progressJob = null
+                    runnerJob = null
+                    activeTargetId = null
+                    stopId = latestStartId
                 }
+                polled
             } ?: break
 
-            when (next) {
-                is SyncRequest.SingleTarget -> {
-                    activeTargetId = next.targetId
-                    val targetName = container.targetRepository.getTarget(next.targetId)?.name
-                    notifyProgress(
-                        title = targetName?.let { "正在同步：$it" } ?: "PhotoSend 正在同步",
-                        progress = container.syncCoordinator.progress.value[next.targetId],
-                    )
-                    container.syncCoordinator.syncTarget(next.targetId)
-                }
-
-                SyncRequest.AllEligible -> {
-                    activeTargetId = null
-                    val eligibleTargets = container.targetRepository.targets.value
-                        .filter { it.dayOneModeCompleted }
-                    for (target in eligibleTargets) {
-                        activeTargetId = target.id
+            try {
+                when (next) {
+                    is SyncRequest.SingleTarget -> {
+                        activeTargetId = next.targetId
+                        val targetName = container.targetRepository.getTarget(next.targetId)?.name
                         notifyProgress(
-                            title = "正在同步：${target.name}",
-                            progress = container.syncCoordinator.progress.value[target.id],
+                            title = targetName?.let { "正在同步：$it" } ?: "PhotoSend 正在同步",
+                            progress = container.syncCoordinator.progress.value[next.targetId],
                         )
-                        container.syncCoordinator.syncTarget(target.id)
+                        container.syncCoordinator.syncTarget(next.targetId)
                     }
+
+                    SyncRequest.AllEligible -> {
+                        activeTargetId = null
+                        val eligibleTargets = container.targetRepository.targets.value
+                            .filter { it.dayOneModeCompleted }
+                        for (target in eligibleTargets) {
+                            activeTargetId = target.id
+                            notifyProgress(
+                                title = "正在同步：${target.name}",
+                                progress = container.syncCoordinator.progress.value[target.id],
+                            )
+                            container.syncCoordinator.syncTarget(target.id)
+                        }
+                    }
+                }
+            } finally {
+                synchronized(queueLock) {
+                    requestQueue.finishInFlight()
+                    activeTargetId = null
                 }
             }
         }
 
-        val stopId = synchronized(queueLock) {
-            if (pendingRequests.isNotEmpty()) {
-                return@synchronized null
-            }
-            progressJob?.cancel()
-            progressJob = null
-            runnerJob = null
-            activeTargetId = null
-            latestStartId
-        }
-
-        if (stopId != null) {
-            finishAndStop(stopId)
-        } else {
-            // Another request arrived right as the queue appeared empty; restart draining.
-            synchronized(queueLock) {
-                if (runnerJob == null && pendingRequests.isNotEmpty()) {
-                    startProgressObserver(container)
-                    runnerJob = serviceScope.launch {
-                        drainRequests(container)
-                    }
-                }
-            }
-        }
+        stopId?.let(::finishAndStop)
     }
 
     private fun startProgressObserver(container: AppContainer) {
@@ -300,11 +289,6 @@ class SyncForegroundService : Service() {
         }
     }
 
-    private sealed interface SyncRequest {
-        data class SingleTarget(val targetId: String) : SyncRequest
-        data object AllEligible : SyncRequest
-    }
-
     companion object {
         const val CHANNEL_ID = "photosend_sync_progress"
         const val NOTIFICATION_ID = 1001
@@ -327,5 +311,42 @@ class SyncForegroundService : Service() {
             }
             ContextCompat.startForegroundService(context, intent)
         }
+    }
+}
+
+internal sealed interface SyncRequest {
+    data class SingleTarget(val targetId: String) : SyncRequest
+    data object AllEligible : SyncRequest
+}
+
+/**
+ * Pure request-queue state guarded by [SyncForegroundService.queueLock].
+ * Deduplicates redundant [SyncRequest.AllEligible] requests while one is in-flight or queued.
+ */
+internal class SyncRequestQueue {
+    private val pending = ArrayDeque<SyncRequest>()
+    private var inFlight: SyncRequest? = null
+
+    val isEmpty: Boolean
+        get() = pending.isEmpty()
+
+    fun enqueue(request: SyncRequest): Boolean {
+        if (request == SyncRequest.AllEligible &&
+            (inFlight == SyncRequest.AllEligible || pending.contains(SyncRequest.AllEligible))
+        ) {
+            return false
+        }
+        pending.addLast(request)
+        return true
+    }
+
+    fun pollNext(): SyncRequest? {
+        val next = pending.removeFirstOrNull() ?: return null
+        inFlight = next
+        return next
+    }
+
+    fun finishInFlight() {
+        inFlight = null
     }
 }

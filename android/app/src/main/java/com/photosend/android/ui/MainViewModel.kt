@@ -8,6 +8,7 @@ import com.photosend.android.model.AppContainer
 import com.photosend.android.model.DEFAULT_SELECTED_FOLDERS
 import com.photosend.android.model.DayOneChoice
 import com.photosend.android.model.MediaFolderInfo
+import com.photosend.android.model.SyncPhase
 import com.photosend.android.model.SyncProgress
 import com.photosend.android.model.SyncResult
 import com.photosend.android.model.Target
@@ -57,6 +58,8 @@ class MainViewModel(
             Build.MODEL?.takeIf { it.isNotBlank() },
         ).joinToString(" ").ifBlank { "Android" }
     },
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val autoSyncCooldownMs: Long = DEFAULT_AUTO_SYNC_COOLDOWN_MS,
 ) : ViewModel() {
 
     val targets: StateFlow<List<Target>> = appContainer.targetRepository.targets
@@ -80,14 +83,19 @@ class MainViewModel(
     private val _settingsState = MutableStateFlow(TargetSettingsUiState())
     val settingsState: StateFlow<TargetSettingsUiState> = _settingsState.asStateFlow()
 
-    private var hasAutoSyncedOnOpen: Boolean = false
+    private var lastAutoSyncAtMs: Long? = null
 
-    fun onAppOpenedWithPermissions() {
-        if (hasAutoSyncedOnOpen) return
-        val hasEligible = targets.value.any { it.dayOneModeCompleted }
-        if (!hasEligible) return
-        hasAutoSyncedOnOpen = true
+    fun onForegroundResumed(hasCoreMediaPermissions: Boolean) {
+        if (!hasCoreMediaPermissions) return
+        if (targets.value.none { it.dayOneModeCompleted }) return
+        if (progressByTarget.value.values.any { it.phase in ACTIVE_SYNC_PHASES }) return
+        val nowMs = clockMs()
+        val previous = lastAutoSyncAtMs
+        if (previous != null && nowMs >= previous && nowMs - previous < autoSyncCooldownMs) {
+            return
+        }
         syncStarter.startSyncAll()
+        lastAutoSyncAtMs = nowMs
     }
 
     fun syncTarget(targetId: String) {
@@ -300,6 +308,16 @@ class MainViewModel(
     }
 
     companion object {
+        const val DEFAULT_AUTO_SYNC_COOLDOWN_MS: Long = 10_000L
+
+        private val ACTIVE_SYNC_PHASES = setOf(
+            SyncPhase.PROBING,
+            SyncPhase.SCANNING,
+            SyncPhase.BASELINING,
+            SyncPhase.CHECKING,
+            SyncPhase.UPLOADING,
+        )
+
         private val BEARER_TOKEN_REGEX = Regex("""(?i)Bearer\s+[A-Za-z0-9._~+/=-]+""")
         private val JSON_TOKEN_REGEX = Regex("""(?i)"(pairing_token|device_token)"\s*:\s*"[^"]*"""")
 
