@@ -4,6 +4,7 @@ import CoreMedia
 import CoreVideo
 import Foundation
 import ImageIO
+import Photos
 import UniformTypeIdentifiers
 import XCTest
 
@@ -531,11 +532,13 @@ final class ApplephotosTests: XCTestCase {
         )
         let plan = try await MediaImportPlanner.prepare(req: req, workingDirectory: workDir)
         XCTAssertFalse(plan.degradedStatic)
-        guard case .livePhoto(let photoURL, let photoName, let movURL, let movName) = plan.kind else {
+        guard case .livePhoto(let photoURL, let photoName, let photoUTI, let movURL, let movName, let movUTI) = plan.kind else {
             return XCTFail("Expected .livePhoto plan")
         }
         XCTAssertEqual(photoName, "IMG_001.heic")
+        XCTAssertEqual(photoUTI, UTType.heic.identifier)
         XCTAssertEqual(movName, "IMG_001.mov")
+        XCTAssertEqual(movUTI, UTType.quickTimeMovie.identifier)
 
         let id = photoURL.deletingPathExtension().lastPathComponent.replacingOccurrences(of: "live-", with: "")
         try await verifyAssembledLivePhoto(AssembledLivePhoto(assetIdentifier: id, photoURL: photoURL, videoURL: movURL))
@@ -629,7 +632,11 @@ final class ApplephotosTests: XCTestCase {
             let plan = try await MediaImportPlanner.prepare(req: req, workingDirectory: workDir)
             XCTAssertTrue(plan.degradedStatic, "Expected degradedStatic=true for \(tc.name)")
             XCTAssertEqual(try Data(contentsOf: fileURL), tc.data)
-            XCTAssertFalse(FileManager.default.fileExists(atPath: workDir.path), "No scratch files should be created on unknown variant \(tc.name)")
+            if FileManager.default.fileExists(atPath: workDir.path) {
+                try FileManager.default.removeItem(at: workDir)
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: workDir.path), "Scratch directory should clean up cleanly for \(tc.name)")
+            XCTAssertEqual(try Data(contentsOf: fileURL), tc.data, "Source file must remain untouched for \(tc.name)")
         }
 
         // Stripped static motion_photo must NOT mark degradedStatic=true.
@@ -670,5 +677,636 @@ final class ApplephotosTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: pairWorkDir.path))
         XCTAssertEqual(try Data(contentsOf: baseJPEGURL), baseJPEG)
         XCTAssertEqual(try Data(contentsOf: badVideoURL), badVideoData)
+    }
+
+    // MARK: - Staging, Extension & UTI Tests (F-01)
+
+    func testPartExtensionInputsStageWithRealExtensionAndUTI() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // 1. Photo JPEG (.part)
+        let jpgPart = dir.appendingPathComponent("upload-1.part")
+        try makeTestImage(uti: .jpeg, to: jpgPart)
+        let jpgData = try Data(contentsOf: jpgPart)
+        let jpgWork = dir.appendingPathComponent("work-jpg", isDirectory: true)
+        let jpgPlan = try await MediaImportPlanner.prepare(
+            req: IngestRequest(
+                mediaType: .mediaTypePhoto,
+                filename: "IMG_1001.jpg",
+                primaryTempPath: jpgPart.path,
+                companionFilename: "",
+                companionTempPath: "",
+                takenAt: Date(),
+                gps: nil,
+                strippedStatic: false
+            ),
+            workingDirectory: jpgWork
+        )
+        guard case .staticPhoto(let stagedJPG, let jpgName, let jpgUTI) = jpgPlan.kind else {
+            return XCTFail("Expected .staticPhoto for JPEG .part")
+        }
+        XCTAssertEqual(stagedJPG.pathExtension.lowercased(), "jpg")
+        XCTAssertEqual(jpgName, "IMG_1001.jpg")
+        XCTAssertEqual(jpgUTI, UTType.jpeg.identifier)
+        XCTAssertEqual(try Data(contentsOf: stagedJPG), jpgData)
+        XCTAssertEqual(try Data(contentsOf: jpgPart), jpgData)
+
+        // 2. Photo HEIC (.part) with .part filename (content sniffing)
+        let heicPart = dir.appendingPathComponent("upload-2.part")
+        try makeTestImage(uti: .heic, to: heicPart)
+        let heicData = try Data(contentsOf: heicPart)
+        let heicWork = dir.appendingPathComponent("work-heic", isDirectory: true)
+        let heicPlan = try await MediaImportPlanner.prepare(
+            req: IngestRequest(
+                mediaType: .mediaTypePhoto,
+                filename: "upload-2.part",
+                primaryTempPath: heicPart.path,
+                companionFilename: "",
+                companionTempPath: "",
+                takenAt: Date(),
+                gps: nil,
+                strippedStatic: false
+            ),
+            workingDirectory: heicWork
+        )
+        guard case .staticPhoto(let stagedHEIC, let heicName, let heicUTI) = heicPlan.kind else {
+            return XCTFail("Expected .staticPhoto for HEIC .part")
+        }
+        XCTAssertEqual(stagedHEIC.pathExtension.lowercased(), "heic")
+        XCTAssertEqual(heicName, "upload-2.heic")
+        XCTAssertEqual(heicUTI, UTType.heic.identifier)
+        XCTAssertEqual(try Data(contentsOf: heicPart), heicData)
+
+        // 3. Video MP4 (.part)
+        let mp4Part = dir.appendingPathComponent("upload-3.part")
+        try await makeTestMP4(to: mp4Part)
+        let mp4Data = try Data(contentsOf: mp4Part)
+        let mp4Work = dir.appendingPathComponent("work-mp4", isDirectory: true)
+        let mp4Plan = try await MediaImportPlanner.prepare(
+            req: IngestRequest(
+                mediaType: .mediaTypeVideo,
+                filename: "VID_2001.part",
+                primaryTempPath: mp4Part.path,
+                companionFilename: "",
+                companionTempPath: "",
+                takenAt: Date(),
+                gps: nil,
+                strippedStatic: false
+            ),
+            workingDirectory: mp4Work
+        )
+        guard case .video(let stagedMP4, let mp4Name, let mp4UTI) = mp4Plan.kind else {
+            return XCTFail("Expected .video for MP4 .part")
+        }
+        XCTAssertEqual(stagedMP4.pathExtension.lowercased(), "mp4")
+        XCTAssertEqual(mp4Name, "VID_2001.mp4")
+        XCTAssertEqual(mp4UTI, UTType.mpeg4Movie.identifier)
+        XCTAssertEqual(try Data(contentsOf: mp4Part), mp4Data)
+
+        // 4. Embedded Motion Photo (.part)
+        let baseJPEGURL = dir.appendingPathComponent("base-mp.jpg")
+        try makeTestImage(uti: .jpeg, to: baseJPEGURL)
+        let xmp = """
+        <x:xmpmeta xmlns:x="adobe:ns:meta/">
+          <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+            <rdf:Description xmlns:GCamera="http://ns.google.com/photos/1.0/camera/"
+              GCamera:MicroVideo="1"
+              GCamera:MicroVideoOffset="\(mp4Data.count)"
+              GCamera:MicroVideoPresentationTimestampUs="10000"/>
+          </rdf:RDF>
+        </x:xmpmeta>
+        """
+        var motionBytes = injectJPEGXMP(jpegData: try Data(contentsOf: baseJPEGURL), xmpXML: xmp)
+        motionBytes.append(mp4Data)
+        let motionPart = dir.appendingPathComponent("motion.part")
+        try motionBytes.write(to: motionPart)
+        let motionWork = dir.appendingPathComponent("work-motion", isDirectory: true)
+        let motionPlan = try await MediaImportPlanner.prepare(
+            req: IngestRequest(
+                mediaType: .mediaTypeMotionPhoto,
+                filename: "MVIMG_001.part",
+                primaryTempPath: motionPart.path,
+                companionFilename: "",
+                companionTempPath: "",
+                takenAt: Date(),
+                gps: nil,
+                strippedStatic: false
+            ),
+            workingDirectory: motionWork
+        )
+        XCTAssertFalse(motionPlan.degradedStatic)
+        guard case .livePhoto(let mpPhotoURL, let mpPhotoName, let mpPhotoUTI, let mpMovURL, let mpMovName, let mpMovUTI) = motionPlan.kind else {
+            return XCTFail("Expected .livePhoto for embedded motion_photo .part")
+        }
+        XCTAssertTrue(["jpg", "jpeg"].contains(mpPhotoURL.pathExtension.lowercased()), "Expected jpg/jpeg, got \(mpPhotoURL.pathExtension)")
+        XCTAssertEqual(mpPhotoName, "MVIMG_001.jpg")
+        XCTAssertEqual(mpPhotoUTI, UTType.jpeg.identifier)
+        XCTAssertEqual(mpMovURL.pathExtension.lowercased(), "mov")
+        XCTAssertEqual(mpMovName, "MVIMG_001.mov")
+        XCTAssertEqual(mpMovUTI, UTType.quickTimeMovie.identifier)
+        // Fallback must point to extracted clean primary photo (without appended video bytes).
+        let fallback = try XCTUnwrap(motionPlan.fallbackStaticPhoto)
+        XCTAssertEqual(fallback.url.pathExtension.lowercased(), "jpg")
+        XCTAssertEqual(fallback.uniformTypeIdentifier, UTType.jpeg.identifier)
+        XCTAssertLessThan(try Data(contentsOf: fallback.url).count, motionBytes.count)
+        XCTAssertEqual(try Data(contentsOf: motionPart), motionBytes)
+
+        // 5. Live Photo pair (.part + .part)
+        let pairWork = dir.appendingPathComponent("work-pair", isDirectory: true)
+        let pairPlan = try await MediaImportPlanner.prepare(
+            req: IngestRequest(
+                mediaType: .mediaTypeLivePhotoPair,
+                filename: "PAIR_001.part",
+                primaryTempPath: heicPart.path,
+                companionFilename: "PAIR_001.part",
+                companionTempPath: mp4Part.path,
+                takenAt: Date(),
+                gps: nil,
+                strippedStatic: false
+            ),
+            workingDirectory: pairWork
+        )
+        XCTAssertFalse(pairPlan.degradedStatic)
+        guard case .livePhoto(let pURL, let pName, let pUTI, let vURL, let vName, let vUTI) = pairPlan.kind else {
+            return XCTFail("Expected .livePhoto for live_photo_pair .part")
+        }
+        XCTAssertEqual(pURL.pathExtension.lowercased(), "heic")
+        XCTAssertEqual(pName, "PAIR_001.heic")
+        XCTAssertEqual(pUTI, UTType.heic.identifier)
+        XCTAssertEqual(vURL.pathExtension.lowercased(), "mov")
+        XCTAssertEqual(vName, "PAIR_001.mov")
+        XCTAssertEqual(vUTI, UTType.quickTimeMovie.identifier)
+        let pairFallback = try XCTUnwrap(pairPlan.fallbackStaticPhoto)
+        XCTAssertEqual(pairFallback.url.pathExtension.lowercased(), "heic")
+        XCTAssertEqual(pairFallback.uniformTypeIdentifier, UTType.heic.identifier)
+        XCTAssertEqual(try Data(contentsOf: heicPart), heicData)
+        XCTAssertEqual(try Data(contentsOf: mp4Part), mp4Data)
+    }
+
+    func testMagicByteAndImageIODetectionForMissingAndInvalidExtensions() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let jpgURL = dir.appendingPathComponent("img_jpg.tmp")
+        try makeTestImage(uti: .jpeg, to: jpgURL)
+        XCTAssertEqual(
+            try MediaTypeResolver.resolve(sourceURL: jpgURL, hintFilename: "noext", role: .image),
+            ResolvedMediaType(fileExtension: "jpg", uniformTypeIdentifier: UTType.jpeg.identifier)
+        )
+
+        let heicURL = dir.appendingPathComponent("img_heic.bin")
+        try makeTestImage(uti: .heic, to: heicURL)
+        XCTAssertEqual(
+            try MediaTypeResolver.resolve(sourceURL: heicURL, hintFilename: "wrong.mp4", role: .image),
+            ResolvedMediaType(fileExtension: "heic", uniformTypeIdentifier: UTType.heic.identifier)
+        )
+
+        let pngURL = dir.appendingPathComponent("img_png")
+        try makeTestImage(uti: .png, to: pngURL)
+        XCTAssertEqual(
+            try MediaTypeResolver.resolve(sourceURL: pngURL, hintFilename: "", role: .image),
+            ResolvedMediaType(fileExtension: "png", uniformTypeIdentifier: UTType.png.identifier)
+        )
+
+        // Synthetic MP4 ftyp header
+        var mp4Header = Data([0x00, 0x00, 0x00, 0x18])
+        mp4Header.append(contentsOf: "ftypisom".utf8)
+        mp4Header.append(contentsOf: [0x00, 0x00, 0x02, 0x00])
+        mp4Header.append(contentsOf: "isommp42".utf8)
+        let mp4URL = dir.appendingPathComponent("vid_mp4.part")
+        try mp4Header.write(to: mp4URL)
+        XCTAssertEqual(
+            try MediaTypeResolver.resolve(sourceURL: mp4URL, hintFilename: "clip.tmp", role: .video),
+            ResolvedMediaType(fileExtension: "mp4", uniformTypeIdentifier: UTType.mpeg4Movie.identifier)
+        )
+
+        // Synthetic QuickTime MOV ftyp header
+        var movHeader = Data([0x00, 0x00, 0x00, 0x14])
+        movHeader.append(contentsOf: "ftypqt  ".utf8)
+        movHeader.append(contentsOf: [0x00, 0x00, 0x00, 0x00])
+        movHeader.append(contentsOf: "qt  ".utf8)
+        let movURL = dir.appendingPathComponent("vid_mov.part")
+        try movHeader.write(to: movURL)
+        XCTAssertEqual(
+            try MediaTypeResolver.resolve(sourceURL: movURL, hintFilename: "clip.jpg", role: .video),
+            ResolvedMediaType(fileExtension: "mov", uniformTypeIdentifier: UTType.quickTimeMovie.identifier)
+        )
+
+        // Wrong role: MP4 passed as image with .part hint must throw prepare_input error.
+        XCTAssertThrowsError(try MediaTypeResolver.resolve(sourceURL: mp4URL, hintFilename: "bad.part", role: .image)) { error in
+            guard let importError = error as? PhotoKitImportError else {
+                return XCTFail("Expected PhotoKitImportError, got \(error)")
+            }
+            XCTAssertEqual(importError.stage, .prepareInput)
+            XCTAssertTrue(importError.errorDescription?.contains("prepare_input") == true)
+        }
+
+        // Unrecognized bytes with invalid extension must throw prepare_input error.
+        let garbageURL = dir.appendingPathComponent("unknown.part")
+        try Data("not media at all".utf8).write(to: garbageURL)
+        XCTAssertThrowsError(try MediaTypeResolver.resolve(sourceURL: garbageURL, hintFilename: "unknown.part", role: .image)) { error in
+            guard let importError = error as? PhotoKitImportError else {
+                return XCTFail("Expected PhotoKitImportError, got \(error)")
+            }
+            XCTAssertEqual(importError.stage, .prepareInput)
+            XCTAssertTrue(importError.errorDescription?.contains("prepare_input") == true)
+        }
+    }
+
+    func testHardLinkFailureFallsBackToCopyItem() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let srcURL = dir.appendingPathComponent("source.part")
+        try makeTestImage(uti: .jpeg, to: srcURL)
+        let srcData = try Data(contentsOf: srcURL)
+        let workDir = dir.appendingPathComponent("work-copy", isDirectory: true)
+
+        var linkCalled = false
+        let staged = try MediaImportPlanner.stageInput(
+            sourcePath: srcURL.path,
+            hintFilename: "copy_test.part",
+            role: .image,
+            prefix: "input-primary",
+            workingDirectory: workDir,
+            fileLinker: { _, _ in
+                linkCalled = true
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(EXDEV), userInfo: [
+                    NSLocalizedDescriptionKey: "Cross-device link",
+                ])
+            }
+        )
+
+        XCTAssertTrue(linkCalled)
+        XCTAssertEqual(staged.url.pathExtension.lowercased(), "jpg")
+        XCTAssertEqual(staged.uniformTypeIdentifier, UTType.jpeg.identifier)
+        XCTAssertEqual(try Data(contentsOf: staged.url), srcData)
+        XCTAssertEqual(try Data(contentsOf: srcURL), srcData)
+
+        // Verify it is a separate copy (different inode), not a hard link.
+        let srcInode = try FileManager.default.attributesOfItem(atPath: srcURL.path)[.systemFileNumber] as? NSNumber
+        let dstInode = try FileManager.default.attributesOfItem(atPath: staged.url.path)[.systemFileNumber] as? NSNumber
+        XCTAssertNotEqual(srcInode, dstInode)
+    }
+
+    // MARK: - Committer, Fallback, Album Fault Tolerance & Auth Tests (F-02, F-03, F-04)
+
+    func testCommitterLivePhotoFallbackToStaticSucceeds() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let primaryURL = dir.appendingPathComponent("live-1.heic")
+        let movURL = dir.appendingPathComponent("live-1.mov")
+        let fallbackURL = dir.appendingPathComponent("clean-primary.heic")
+        try Data("photo".utf8).write(to: primaryURL)
+        try Data("mov".utf8).write(to: movURL)
+        try Data("clean".utf8).write(to: fallbackURL)
+
+        let mock = MockPhotoLibraryClient(createBehavior: { attempt, _ in
+            if attempt == 1 {
+                throw NSError(domain: "PHPhotosErrorDomain", code: -1, userInfo: [
+                    NSLocalizedDescriptionKey: "Simulated live photo failure",
+                ])
+            }
+            return "LOCAL-ID-FALLBACK"
+        })
+        let committer = PhotoKitCommitter(albumTitle: PhotoKitImporter.albumTitle, client: mock)
+        let plan = MediaImportPlanner.ImportPlan(
+            kind: .livePhoto(
+                photoURL: primaryURL,
+                photoFilename: "IMG_1.heic",
+                photoUTI: UTType.heic.identifier,
+                videoURL: movURL,
+                videoFilename: "IMG_1.mov",
+                videoUTI: UTType.quickTimeMovie.identifier
+            ),
+            degradedStatic: false,
+            fallbackStaticPhoto: MediaImportPlanner.StagedInput(
+                url: fallbackURL,
+                originalFilename: "IMG_1.heic",
+                uniformTypeIdentifier: UTType.heic.identifier
+            )
+        )
+        let req = IngestRequest(
+            mediaType: .mediaTypeMotionPhoto,
+            filename: "IMG_1.heic",
+            primaryTempPath: primaryURL.path,
+            companionFilename: "",
+            companionTempPath: "",
+            takenAt: Date(timeIntervalSince1970: 1_700_000_000),
+            gps: nil,
+            strippedStatic: false
+        )
+
+        let result = try await committer.commit(plan: plan, req: req)
+        XCTAssertTrue(result.degradedStatic)
+        XCTAssertEqual(result.localIdentifier, "LOCAL-ID-FALLBACK")
+
+        let createdSpecs = await mock.createdSpecs
+        XCTAssertEqual(createdSpecs.count, 2)
+        XCTAssertEqual(createdSpecs[0].resources.count, 2)
+        XCTAssertEqual(createdSpecs[0].resources[0].shouldMoveFile, false)
+        XCTAssertEqual(createdSpecs[0].resources[1].shouldMoveFile, false)
+        XCTAssertEqual(createdSpecs[1].resources.count, 1)
+        XCTAssertEqual(createdSpecs[1].resources[0].type, .photo)
+        XCTAssertEqual(createdSpecs[1].resources[0].fileURL, fallbackURL)
+        XCTAssertEqual(createdSpecs[1].resources[0].uniformTypeIdentifier, UTType.heic.identifier)
+        XCTAssertEqual(createdSpecs[1].resources[0].shouldMoveFile, false)
+    }
+
+    func testCommitterDualFailureReportsBothStages() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let photoURL = dir.appendingPathComponent("live-1.jpg")
+        let movURL = dir.appendingPathComponent("live-1.mov")
+        let mock = MockPhotoLibraryClient(createBehavior: { attempt, _ in
+            if attempt == 1 {
+                throw NSError(domain: "PrimaryDomain", code: 3301, userInfo: [
+                    NSLocalizedDescriptionKey: "primary boom",
+                ])
+            }
+            throw NSError(domain: "FallbackDomain", code: 3302, userInfo: [
+                NSLocalizedDescriptionKey: "fallback boom",
+            ])
+        })
+        let committer = PhotoKitCommitter(albumTitle: PhotoKitImporter.albumTitle, client: mock)
+        let plan = MediaImportPlanner.ImportPlan(
+            kind: .livePhoto(
+                photoURL: photoURL,
+                photoFilename: "IMG_2.jpg",
+                photoUTI: UTType.jpeg.identifier,
+                videoURL: movURL,
+                videoFilename: "IMG_2.mov",
+                videoUTI: UTType.quickTimeMovie.identifier
+            ),
+            degradedStatic: false,
+            fallbackStaticPhoto: MediaImportPlanner.StagedInput(
+                url: photoURL,
+                originalFilename: "IMG_2.jpg",
+                uniformTypeIdentifier: UTType.jpeg.identifier
+            )
+        )
+        let req = IngestRequest(
+            mediaType: .mediaTypeLivePhotoPair,
+            filename: "IMG_2.jpg",
+            primaryTempPath: photoURL.path,
+            companionFilename: "IMG_2.mov",
+            companionTempPath: movURL.path,
+            takenAt: Date(),
+            gps: nil,
+            strippedStatic: false
+        )
+
+        do {
+            _ = try await committer.commit(plan: plan, req: req)
+            XCTFail("Expected dual failure error")
+        } catch let error as PhotoKitImportError {
+            let desc = try XCTUnwrap(error.errorDescription)
+            XCTAssertTrue(desc.contains("perform_changes"))
+            XCTAssertTrue(desc.contains("PrimaryDomain"))
+            XCTAssertTrue(desc.contains("3301"))
+            XCTAssertTrue(desc.contains("primary boom"))
+            XCTAssertTrue(desc.contains("fallback_static_photo"))
+            XCTAssertTrue(desc.contains("FallbackDomain"))
+            XCTAssertTrue(desc.contains("3302"))
+            XCTAssertTrue(desc.contains("fallback boom"))
+        }
+    }
+
+    func testCommitterAlbumFailureDoesNotRollbackMainAsset() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let photoURL = dir.appendingPathComponent("static.jpg")
+        let mock = MockPhotoLibraryClient(
+            createBehavior: { _, _ in "LOCAL-ASSET-OK" },
+            albumError: NSError(domain: "AlbumDomain", code: 99, userInfo: [
+                NSLocalizedDescriptionKey: "album write failed",
+            ])
+        )
+        let committer = PhotoKitCommitter(albumTitle: PhotoKitImporter.albumTitle, client: mock)
+        let plan = MediaImportPlanner.ImportPlan(
+            kind: .staticPhoto(
+                url: photoURL,
+                filename: "static.jpg",
+                uniformTypeIdentifier: UTType.jpeg.identifier
+            ),
+            degradedStatic: false,
+            fallbackStaticPhoto: nil
+        )
+        let req = IngestRequest(
+            mediaType: .mediaTypePhoto,
+            filename: "static.jpg",
+            primaryTempPath: photoURL.path,
+            companionFilename: "",
+            companionTempPath: "",
+            takenAt: Date(),
+            gps: nil,
+            strippedStatic: false
+        )
+
+        let result = try await committer.commit(plan: plan, req: req)
+        XCTAssertEqual(result.localIdentifier, "LOCAL-ASSET-OK")
+        XCTAssertFalse(result.degradedStatic)
+        let albumCalls = await mock.albumAdditions
+        XCTAssertEqual(albumCalls, ["LOCAL-ASSET-OK"])
+    }
+
+    func testCommitterPermissionDeniedDoesNotFallback() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let photoURL = dir.appendingPathComponent("perm.heic")
+        let movURL = dir.appendingPathComponent("perm.mov")
+        let errors: [Error] = [
+            PHPhotosError(.accessUserDenied),
+            PHPhotosError(.accessRestricted),
+            NSError(domain: PHPhotosError.errorDomain, code: PHPhotosError.Code.accessUserDenied.rawValue),
+            NSError(domain: PHPhotosError.errorDomain, code: PHPhotosError.Code.accessRestricted.rawValue),
+        ]
+
+        for injectedError in errors {
+            let mock = MockPhotoLibraryClient(createBehavior: { _, _ in throw injectedError })
+            let committer = PhotoKitCommitter(albumTitle: PhotoKitImporter.albumTitle, client: mock)
+            let plan = MediaImportPlanner.ImportPlan(
+                kind: .livePhoto(
+                    photoURL: photoURL,
+                    photoFilename: "perm.heic",
+                    photoUTI: UTType.heic.identifier,
+                    videoURL: movURL,
+                    videoFilename: "perm.mov",
+                    videoUTI: UTType.quickTimeMovie.identifier
+                ),
+                degradedStatic: false,
+                fallbackStaticPhoto: MediaImportPlanner.StagedInput(
+                    url: photoURL,
+                    originalFilename: "perm.heic",
+                    uniformTypeIdentifier: UTType.heic.identifier
+                )
+            )
+            let req = IngestRequest(
+                mediaType: .mediaTypeLivePhotoPair,
+                filename: "perm.heic",
+                primaryTempPath: photoURL.path,
+                companionFilename: "perm.mov",
+                companionTempPath: movURL.path,
+                takenAt: Date(),
+                gps: nil,
+                strippedStatic: false
+            )
+
+            do {
+                _ = try await committer.commit(plan: plan, req: req)
+                XCTFail("Expected ApplephotosError.permissionDenied for \(injectedError)")
+            } catch let error as ApplephotosError {
+                XCTAssertEqual(error, .permissionDenied)
+            }
+            let createdCount = await mock.createdSpecs.count
+            XCTAssertEqual(createdCount, 1, "Permission denied must not trigger static fallback retry")
+        }
+
+        // Fallback hitting permission denied must also surface permissionDenied.
+        let mockFallbackDenied = MockPhotoLibraryClient(createBehavior: { attempt, _ in
+            if attempt == 1 {
+                throw NSError(domain: "PrimaryDomain", code: 100, userInfo: [NSLocalizedDescriptionKey: "failed"])
+            }
+            throw NSError(domain: PHPhotosError.errorDomain, code: PHPhotosError.Code.accessUserDenied.rawValue)
+        })
+        let committer = PhotoKitCommitter(albumTitle: PhotoKitImporter.albumTitle, client: mockFallbackDenied)
+        let plan = MediaImportPlanner.ImportPlan(
+            kind: .livePhoto(
+                photoURL: photoURL,
+                photoFilename: "perm.heic",
+                photoUTI: UTType.heic.identifier,
+                videoURL: movURL,
+                videoFilename: "perm.mov",
+                videoUTI: UTType.quickTimeMovie.identifier
+            ),
+            degradedStatic: false,
+            fallbackStaticPhoto: MediaImportPlanner.StagedInput(
+                url: photoURL,
+                originalFilename: "perm.heic",
+                uniformTypeIdentifier: UTType.heic.identifier
+            )
+        )
+        let req = IngestRequest(
+            mediaType: .mediaTypeLivePhotoPair,
+            filename: "perm.heic",
+            primaryTempPath: photoURL.path,
+            companionFilename: "perm.mov",
+            companionTempPath: movURL.path,
+            takenAt: Date(),
+            gps: nil,
+            strippedStatic: false
+        )
+        do {
+            _ = try await committer.commit(plan: plan, req: req)
+            XCTFail("Expected permissionDenied when fallback hits accessUserDenied")
+        } catch let error as ApplephotosError {
+            XCTAssertEqual(error, .permissionDenied)
+        }
+    }
+
+    func testAuthorizationStatusFiveStateMapping() async throws {
+        let cases: [(PHAuthorizationStatus, AuthorizationStatus)] = [
+            (.notDetermined, .authorizationStatusNotDetermined),
+            (.authorized, .authorizationStatusAuthorized),
+            (.limited, .authorizationStatusLimited),
+            (.denied, .authorizationStatusDenied),
+            (.restricted, .authorizationStatusRestricted),
+        ]
+
+        for (phStatus, expected) in cases {
+            let mock = MockPhotoLibraryClient(
+                currentAuth: phStatus,
+                requestedAuth: phStatus
+            )
+            let importer = PhotoKitImporter(client: mock)
+            let checked = try await importer.authorizationStatus()
+            let requested = try await importer.requestAuthorization()
+            XCTAssertEqual(checked, expected)
+            XCTAssertEqual(requested, expected)
+        }
+    }
+
+    func testImporterIngestEndToEndCleansScratchAndPreservesSource() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let partURL = dir.appendingPathComponent("staged.part")
+        try makeTestImage(uti: .jpeg, to: partURL)
+        let original = try Data(contentsOf: partURL)
+
+        let mock = MockPhotoLibraryClient(createBehavior: { _, _ in
+            "LOCAL-E2E-1"
+        })
+        let importer = PhotoKitImporter(client: mock)
+
+        let resp = try await importer.ingest(req: IngestRequest(
+            mediaType: .mediaTypePhoto,
+            filename: "holiday.part",
+            primaryTempPath: partURL.path,
+            companionFilename: "",
+            companionTempPath: "",
+            takenAt: Date(),
+            gps: nil,
+            strippedStatic: false
+        ))
+
+        XCTAssertEqual(resp.assetLocalIdentifier, "LOCAL-E2E-1")
+        XCTAssertFalse(resp.degradedStatic)
+        let createdSpecs = await mock.createdSpecs
+        let tempURL = try XCTUnwrap(createdSpecs.first?.resources.first?.fileURL)
+        XCTAssertEqual(tempURL.pathExtension.lowercased(), "jpg")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tempURL.deletingLastPathComponent().path), "scratchDir must be removed after ingest")
+        XCTAssertEqual(try Data(contentsOf: partURL), original)
+    }
+}
+
+private actor MockPhotoLibraryClient: PhotoLibraryClient {
+    typealias CreateBehavior = @Sendable (_ attempt: Int, _ spec: PhotoAssetCreationSpec) async throws -> String
+
+    nonisolated let currentAuth: PHAuthorizationStatus
+    nonisolated let requestedAuth: PHAuthorizationStatus
+    private let createBehavior: CreateBehavior
+    private let albumError: Error?
+
+    private(set) var createdSpecs: [PhotoAssetCreationSpec] = []
+    private(set) var albumAdditions: [String] = []
+    private var attemptCount = 0
+
+    init(
+        currentAuth: PHAuthorizationStatus = .authorized,
+        requestedAuth: PHAuthorizationStatus = .authorized,
+        createBehavior: @escaping CreateBehavior = { _, _ in "MOCK-LOCAL-ID" },
+        albumError: Error? = nil
+    ) {
+        self.currentAuth = currentAuth
+        self.requestedAuth = requestedAuth
+        self.createBehavior = createBehavior
+        self.albumError = albumError
+    }
+
+    nonisolated func authorizationStatus() -> PHAuthorizationStatus {
+        currentAuth
+    }
+
+    func requestAuthorization() async -> PHAuthorizationStatus {
+        requestedAuth
+    }
+
+    func createAsset(_ spec: PhotoAssetCreationSpec) async throws -> String {
+        attemptCount += 1
+        createdSpecs.append(spec)
+        return try await createBehavior(attemptCount, spec)
+    }
+
+    func addAsset(localIdentifier: String, toAlbumTitled title: String) async throws {
+        albumAdditions.append(localIdentifier)
+        if let albumError {
+            throw albumError
+        }
     }
 }

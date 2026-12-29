@@ -23,6 +23,8 @@ import (
 	"github.com/badships/photosend/server/internal/sink"
 	"github.com/badships/photosend/server/internal/staging"
 	"github.com/badships/photosend/server/internal/store"
+	"github.com/badships/photosend/server/native/applephotos"
+	"github.com/egoist/mygo/native"
 )
 
 type testEnv struct {
@@ -1129,6 +1131,100 @@ func TestRetryFailedEdgeCasesAndReentrantSubscriber(t *testing.T) {
 	}
 	if !reentrantSawDest.Load() {
 		t.Fatalf("expected subscriber callback to run without deadlocking")
+	}
+}
+
+func TestApplePhotosErrorDetailPassthroughOnCommitAndRetry(t *testing.T) {
+	initialNativeErr := &native.Error{
+		Domain:  "Applephotos.PhotoKitImportError",
+		Message: "[perform_changes] domain=PHPhotosErrorDomain code=3302 description=Resource creation failed; [fallback_static_photo] domain=PHPhotosErrorDomain code=3303 description=Fallback failed",
+	}
+	initialErr := fmt.Errorf("%w: %w", applephotos.ErrImportFailed, initialNativeErr)
+
+	fake := &flakySink{
+		kind:    protocol.DestinationApplePhotos,
+		failErr: initialErr,
+	}
+	env := newTestEnv(t, 0, false, fake)
+	dev := env.pairDevice("dev-err-detail", "Detail Phone")
+
+	data := []byte("apple-photos-error-detail-bytes")
+	hash := sha256Hex(data)
+	uploadID := "upload-err-detail-1"
+
+	resp, body := env.uploadBytes(dev.DeviceToken, uploadID, protocol.UploadPartPrimary, 0, data)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("upload failed: %d %s", resp.StatusCode, string(body))
+	}
+
+	commitReq := protocol.CommitRequest{
+		MediaType:      protocol.MediaTypeMotionPhoto,
+		Filename:       "MVIMG_DETAIL.jpg",
+		OriginalSHA256: hash,
+		PayloadSHA256:  hash,
+		TakenAt:        "2026-06-15T19:00:00Z",
+		DeviceName:     "Detail Phone",
+	}
+	resp, body = env.doJSON(http.MethodPost, "/api/v1/uploads/"+uploadID+"/commit", dev.DeviceToken, commitReq)
+	errResp := assertErrorCode(t, resp, body, http.StatusInternalServerError, protocol.ErrorCodeDestinationError)
+
+	assertContainsAll := func(label, got string, wants ...string) {
+		t.Helper()
+		if got == applephotos.ErrImportFailed.Error() {
+			t.Fatalf("%s degraded to bare import_failed: %q", label, got)
+		}
+		for _, want := range wants {
+			if !strings.Contains(got, want) {
+				t.Fatalf("%s=%q missing %q", label, got, want)
+			}
+		}
+	}
+
+	initialWants := []string{
+		"perform_changes",
+		"fallback_static_photo",
+		"PHPhotosErrorDomain",
+		"code=3302",
+		"Resource creation failed",
+		"code=3303",
+		"Fallback failed",
+	}
+	assertContainsAll("commit response error.message", errResp.Error.Message, initialWants...)
+
+	failed, err := env.engine.FailedRecords(context.Background())
+	if err != nil || len(failed) != 1 {
+		t.Fatalf("expected 1 failed record, got len=%d err=%v", len(failed), err)
+	}
+	assertContainsAll("sync_records.error_message after commit", failed[0].ErrorMessage, initialWants...)
+
+	retryNativeErr := &native.Error{
+		Domain:  "Applephotos.PhotoKitImportError",
+		Message: "[prepare_input] unable to determine valid image media type for 'BROKEN.bin'",
+	}
+	fake.mu.Lock()
+	fake.failErr = fmt.Errorf("%w: %w", applephotos.ErrImportFailed, retryNativeErr)
+	fake.mu.Unlock()
+
+	if _, err := env.engine.RetryFailed(context.Background(), failed[0].ID); err == nil {
+		t.Fatal("expected RetryFailed to return error")
+	}
+	reloaded, err := env.store.GetRecord(context.Background(), failed[0].ID)
+	if err != nil {
+		t.Fatalf("get record: %v", err)
+	}
+	if reloaded.Status != store.RecordStatusFailed {
+		t.Fatalf("expected failed status after failed retry, got %+v", reloaded)
+	}
+	assertContainsAll("sync_records.error_message after retry", reloaded.ErrorMessage,
+		"prepare_input",
+		"unable to determine valid image media type",
+		"BROKEN.bin",
+	)
+	if exists, _ := env.store.HasFingerprint(context.Background(), hash); exists {
+		t.Fatal("failed commit/retry must not write ledger")
+	}
+	if _, err := env.staging.Status(uploadID); err != nil {
+		t.Fatalf("expected staging preserved after failed retry, got %v", err)
 	}
 }
 
