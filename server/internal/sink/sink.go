@@ -34,6 +34,7 @@ type IngestInput struct {
 type IngestResult struct {
 	Destination        protocol.DestinationKind
 	DegradedStatic     bool
+	DegradeReason      string
 	FinalPath          string
 	CompanionFinalPath string
 }

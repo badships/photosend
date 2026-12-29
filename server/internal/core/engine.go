@@ -449,7 +449,7 @@ func (e *Engine) RetryFailed(ctx context.Context, recordID string) (store.SyncRe
 		if !destKind.Valid() {
 			destKind = e.DestinationKind()
 		}
-		updated, err := e.store.MarkRetrySucceeded(ctx, recordID, current.DeviceID, req, destKind, current.DegradedStatic)
+		updated, err := e.store.MarkRetrySucceeded(ctx, recordID, current.DeviceID, req, destKind, current.DegradedStatic, "")
 		if err != nil {
 			return store.SyncRecord{}, err
 		}
@@ -519,7 +519,7 @@ func (e *Engine) RetryFailed(ctx context.Context, recordID string) (store.SyncRe
 		resultDest = destKind
 	}
 
-	updated, err := e.store.MarkRetrySucceeded(ctx, recordID, current.DeviceID, req, resultDest, res.DegradedStatic)
+	updated, err := e.store.MarkRetrySucceeded(ctx, recordID, current.DeviceID, req, resultDest, res.DegradedStatic, res.DegradeReason)
 	if err != nil {
 		return store.SyncRecord{}, err
 	}

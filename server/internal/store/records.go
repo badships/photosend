@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/badships/photosend/server/internal/protocol"
@@ -20,6 +21,7 @@ func (s *Store) RecordImported(
 	req protocol.CommitRequest,
 	dest protocol.DestinationKind,
 	degradedStatic bool,
+	degradeReason string,
 ) (SyncRecord, error) {
 	takenAt, err := protocol.ParseTakenAt(req.TakenAt)
 	if err != nil {
@@ -32,6 +34,11 @@ func (s *Store) RecordImported(
 	id, err := newRecordID()
 	if err != nil {
 		return SyncRecord{}, err
+	}
+
+	errMsg := ""
+	if degradedStatic {
+		errMsg = strings.TrimSpace(degradeReason)
 	}
 
 	now := s.nowUTC()
@@ -53,7 +60,7 @@ func (s *Store) RecordImported(
 			id, upload_id, device_id, device_name, filename, media_type,
 			original_sha256, status, destination, degraded_static,
 			error_message, commit_request_json, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		id,
 		uploadID,
@@ -65,6 +72,7 @@ func (s *Store) RecordImported(
 		string(RecordStatusImported),
 		string(dest),
 		boolToInt(degradedStatic),
+		errMsg,
 		string(reqJSON),
 		nowStr,
 		nowStr,
@@ -88,6 +96,7 @@ func (s *Store) RecordImported(
 		Status:            RecordStatusImported,
 		Destination:       dest,
 		DegradedStatic:    degradedStatic,
+		ErrorMessage:      errMsg,
 		CommitRequestJSON: string(reqJSON),
 		CreatedAt:         now,
 		UpdatedAt:         now,
@@ -248,6 +257,7 @@ func (s *Store) MarkRetrySucceeded(
 	req protocol.CommitRequest,
 	dest protocol.DestinationKind,
 	degradedStatic bool,
+	degradeReason string,
 ) (SyncRecord, error) {
 	takenAt, err := protocol.ParseTakenAt(req.TakenAt)
 	if err != nil {
@@ -256,6 +266,11 @@ func (s *Store) MarkRetrySucceeded(
 	reqJSON, err := json.Marshal(req)
 	if err != nil {
 		return SyncRecord{}, fmt.Errorf("store: marshal retry commit request: %w", err)
+	}
+
+	errMsg := ""
+	if degradedStatic {
+		errMsg = strings.TrimSpace(degradeReason)
 	}
 
 	now := s.nowUTC()
@@ -301,7 +316,7 @@ func (s *Store) MarkRetrySucceeded(
 		    status              = ?,
 		    destination         = ?,
 		    degraded_static     = ?,
-		    error_message       = '',
+		    error_message       = ?,
 		    commit_request_json = ?,
 		    updated_at          = ?
 		WHERE id = ?
@@ -314,6 +329,7 @@ func (s *Store) MarkRetrySucceeded(
 		string(RecordStatusImported),
 		string(dest),
 		boolToInt(degradedStatic),
+		errMsg,
 		string(reqJSON),
 		nowStr,
 		recordID,
@@ -334,7 +350,7 @@ func (s *Store) MarkRetrySucceeded(
 	rec.Status = RecordStatusImported
 	rec.Destination = dest
 	rec.DegradedStatic = degradedStatic
-	rec.ErrorMessage = ""
+	rec.ErrorMessage = errMsg
 	rec.CommitRequestJSON = string(reqJSON)
 	rec.UpdatedAt = now
 	return rec, nil

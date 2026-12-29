@@ -368,7 +368,7 @@ func TestFailedRecordAtomicRetryAndTodayCount(t *testing.T) {
 		TakenAt:        "2026-12-28T20:00:00+08:00",
 		DeviceName:     "Phone Example",
 	}
-	if _, err := s.RecordImported(ctx, "dev-1", "up-prev", prevReq, protocol.DestinationLocalFolder, false); err != nil {
+	if _, err := s.RecordImported(ctx, "dev-1", "up-prev", prevReq, protocol.DestinationLocalFolder, false, ""); err != nil {
 		t.Fatalf("RecordImported prev: %v", err)
 	}
 
@@ -417,7 +417,7 @@ func TestFailedRecordAtomicRetryAndTodayCount(t *testing.T) {
 
 	// 3. Retry succeeds today: atomically writes both fingerprints and updates status.
 	s.now = func() time.Time { return todayMorning }
-	retried, err := s.MarkRetrySucceeded(ctx, failedRec.ID, "dev-1", failReq, protocol.DestinationApplePhotos, true)
+	retried, err := s.MarkRetrySucceeded(ctx, failedRec.ID, "dev-1", failReq, protocol.DestinationApplePhotos, true, "")
 	if err != nil {
 		t.Fatalf("MarkRetrySucceeded: %v", err)
 	}
@@ -448,7 +448,7 @@ func TestFailedRecordAtomicRetryAndTodayCount(t *testing.T) {
 		TakenAt:        "2026-12-29T00:00:00+08:00",
 		DeviceName:     "Phone Example",
 	}
-	if _, err := s.RecordImported(ctx, "dev-1", "up-mid", midnightReq, protocol.DestinationLocalFolder, false); err != nil {
+	if _, err := s.RecordImported(ctx, "dev-1", "up-mid", midnightReq, protocol.DestinationLocalFolder, false, ""); err != nil {
 		t.Fatalf("RecordImported midnight: %v", err)
 	}
 
@@ -479,6 +479,103 @@ func TestFailedRecordAtomicRetryAndTodayCount(t *testing.T) {
 	}
 	if _, err := s.GetRecord(ctx, "missing"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("GetRecord(missing) err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestRecordImportedAndRetryDegradeReason(t *testing.T) {
+	s, _ := openTestStore(t)
+	ctx := context.Background()
+
+	makeReq := func(seed, name string, mediaType protocol.MediaType) protocol.CommitRequest {
+		h := makeHash(seed)
+		return protocol.CommitRequest{
+			MediaType:      mediaType,
+			Filename:       name,
+			OriginalSHA256: h,
+			PayloadSHA256:  h,
+			TakenAt:        "2026-12-29T10:00:00Z",
+			DeviceName:     "Phone X",
+		}
+	}
+
+	// RecordImported with degradedStatic=true trims and persists degradeReason.
+	degReq := makeReq("deg-imp", "MVIMG_001.jpg", protocol.MediaTypeMotionPhoto)
+	impDeg, err := s.RecordImported(ctx, "dev-1", "up-deg-imp", degReq, protocol.DestinationApplePhotos, true, "  [motion_photo_parse] missing video tail  ")
+	if err != nil {
+		t.Fatalf("RecordImported degraded: %v", err)
+	}
+	wantDeg := "[motion_photo_parse] missing video tail"
+	if !impDeg.DegradedStatic || impDeg.ErrorMessage != wantDeg {
+		t.Fatalf("impDeg = (%v, %q), want (true, %q)", impDeg.DegradedStatic, impDeg.ErrorMessage, wantDeg)
+	}
+	gotDeg, err := s.GetRecord(ctx, impDeg.ID)
+	if err != nil || !gotDeg.DegradedStatic || gotDeg.ErrorMessage != wantDeg {
+		t.Fatalf("GetRecord impDeg = (%+v, %v), want degraded with %q", gotDeg, err, wantDeg)
+	}
+
+	// RecordImported with degradedStatic=false forces error_message to "".
+	cleanReq := makeReq("clean-imp", "IMG_002.jpg", protocol.MediaTypePhoto)
+	impClean, err := s.RecordImported(ctx, "dev-1", "up-clean-imp", cleanReq, protocol.DestinationApplePhotos, false, "  must be cleared  ")
+	if err != nil {
+		t.Fatalf("RecordImported clean: %v", err)
+	}
+	if impClean.DegradedStatic || impClean.ErrorMessage != "" {
+		t.Fatalf("impClean = (%v, %q), want (false, \"\")", impClean.DegradedStatic, impClean.ErrorMessage)
+	}
+	gotClean, err := s.GetRecord(ctx, impClean.ID)
+	if err != nil || gotClean.DegradedStatic || gotClean.ErrorMessage != "" {
+		t.Fatalf("GetRecord impClean = (%+v, %v), want empty error_message", gotClean, err)
+	}
+
+	// MarkRetrySucceeded with degradedStatic=true overwrites failure message with trimmed degradeReason.
+	retryDegReq := makeReq("retry-deg", "MVIMG_003.jpg", protocol.MediaTypeMotionPhoto)
+	failedDeg, err := s.RecordFailed(ctx, "up-retry-deg", "dev-1", retryDegReq, protocol.DestinationApplePhotos, "old failure")
+	if err != nil {
+		t.Fatalf("RecordFailed retryDeg: %v", err)
+	}
+	wantRetryDeg := "[assemble_live_photo] readback mismatch"
+	retriedDeg, err := s.MarkRetrySucceeded(ctx, failedDeg.ID, "dev-1", retryDegReq, protocol.DestinationApplePhotos, true, "  "+wantRetryDeg+"\n")
+	if err != nil {
+		t.Fatalf("MarkRetrySucceeded degraded: %v", err)
+	}
+	if retriedDeg.Status != RecordStatusImported || !retriedDeg.DegradedStatic || retriedDeg.ErrorMessage != wantRetryDeg {
+		t.Fatalf("retriedDeg = %+v, want imported degraded %q", retriedDeg, wantRetryDeg)
+	}
+	gotRetryDeg, err := s.GetRecord(ctx, failedDeg.ID)
+	if err != nil || !gotRetryDeg.DegradedStatic || gotRetryDeg.ErrorMessage != wantRetryDeg {
+		t.Fatalf("GetRecord retriedDeg = (%+v, %v), want %q", gotRetryDeg, err, wantRetryDeg)
+	}
+
+	// MarkRetrySucceeded with degradedStatic=false clears old failure message even when reason is non-empty.
+	retryCleanReq := makeReq("retry-clean", "IMG_004.jpg", protocol.MediaTypePhoto)
+	failedClean, err := s.RecordFailed(ctx, "up-retry-clean", "dev-1", retryCleanReq, protocol.DestinationApplePhotos, "old failure")
+	if err != nil {
+		t.Fatalf("RecordFailed retryClean: %v", err)
+	}
+	retriedClean, err := s.MarkRetrySucceeded(ctx, failedClean.ID, "dev-1", retryCleanReq, protocol.DestinationApplePhotos, false, "  ignored  ")
+	if err != nil {
+		t.Fatalf("MarkRetrySucceeded clean: %v", err)
+	}
+	if retriedClean.Status != RecordStatusImported || retriedClean.DegradedStatic || retriedClean.ErrorMessage != "" {
+		t.Fatalf("retriedClean = %+v, want imported clean empty error_message", retriedClean)
+	}
+	gotRetryClean, err := s.GetRecord(ctx, failedClean.ID)
+	if err != nil || gotRetryClean.DegradedStatic || gotRetryClean.ErrorMessage != "" {
+		t.Fatalf("GetRecord retriedClean = (%+v, %v), want empty error_message", gotRetryClean, err)
+	}
+
+	// MarkRetrySucceeded with degradedStatic=true and whitespace-only reason persists "".
+	retryBlankReq := makeReq("retry-blank", "MVIMG_005.jpg", protocol.MediaTypeMotionPhoto)
+	failedBlank, err := s.RecordFailed(ctx, "up-retry-blank", "dev-1", retryBlankReq, protocol.DestinationApplePhotos, "old failure")
+	if err != nil {
+		t.Fatalf("RecordFailed retryBlank: %v", err)
+	}
+	retriedBlank, err := s.MarkRetrySucceeded(ctx, failedBlank.ID, "dev-1", retryBlankReq, protocol.DestinationApplePhotos, true, "   \t ")
+	if err != nil {
+		t.Fatalf("MarkRetrySucceeded blank: %v", err)
+	}
+	if !retriedBlank.DegradedStatic || retriedBlank.ErrorMessage != "" {
+		t.Fatalf("retriedBlank = %+v, want degraded with empty error_message", retriedBlank)
 	}
 }
 
@@ -528,7 +625,7 @@ func TestConcurrentAccessRaceSafe(t *testing.T) {
 					TakenAt:        "2026-12-29T09:00:00Z",
 					DeviceName:     fmt.Sprintf("Device %d", workerID),
 				}
-				if _, err := s.RecordImported(ctx, devID, fmt.Sprintf("up-%d-%d", workerID, i), req, protocol.DestinationLocalFolder, false); err != nil {
+				if _, err := s.RecordImported(ctx, devID, fmt.Sprintf("up-%d-%d", workerID, i), req, protocol.DestinationLocalFolder, false, ""); err != nil {
 					errCh <- fmt.Errorf("RecordImported %d/%d: %w", workerID, i, err)
 					return
 				}

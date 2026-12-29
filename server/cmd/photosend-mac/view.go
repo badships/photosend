@@ -638,6 +638,8 @@ func (m *panelModel) recordsSection(c *ui.Context) {
 								ui.Text(fmt.Sprintf("%s · %s", r.DeviceName, formatTimestamp(r.UpdatedAt))).Style(wrappedPathStyle)
 								if isFailed && r.ErrorMessage != "" {
 									ui.Text(r.ErrorMessage).Style(errorTextStyle)
+								} else if !isFailed && r.DegradedStatic && r.ErrorMessage != "" {
+									ui.Text("降级原因：" + r.ErrorMessage).Style(warningTextStyle)
 								}
 							})
 							if isFailed {

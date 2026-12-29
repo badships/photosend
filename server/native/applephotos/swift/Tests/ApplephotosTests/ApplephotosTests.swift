@@ -1263,6 +1263,1001 @@ final class ApplephotosTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: tempURL.deletingLastPathComponent().path), "scratchDir must be removed after ingest")
         XCTAssertEqual(try Data(contentsOf: partURL), original)
     }
+
+    // MARK: - F-01 Vendor JPEG / HEIC MakerApple["17"] Regression Tests
+
+    private struct TIFFTestEntry {
+        let tag: UInt16
+        let type: UInt16
+        let count: UInt32
+        let data: [UInt8] // raw bytes for value; inline if <= 4 bytes else placed out-of-line
+    }
+
+    private func writeU16(_ v: UInt16, littleEndian: Bool, into buf: inout [UInt8]) {
+        if littleEndian {
+            buf.append(UInt8(v & 0xFF))
+            buf.append(UInt8((v >> 8) & 0xFF))
+        } else {
+            buf.append(UInt8((v >> 8) & 0xFF))
+            buf.append(UInt8(v & 0xFF))
+        }
+    }
+
+    private func writeU32(_ v: UInt32, littleEndian: Bool, into buf: inout [UInt8]) {
+        if littleEndian {
+            buf.append(UInt8(v & 0xFF))
+            buf.append(UInt8((v >> 8) & 0xFF))
+            buf.append(UInt8((v >> 16) & 0xFF))
+            buf.append(UInt8((v >> 24) & 0xFF))
+        } else {
+            buf.append(UInt8((v >> 24) & 0xFF))
+            buf.append(UInt8((v >> 16) & 0xFF))
+            buf.append(UInt8((v >> 8) & 0xFF))
+            buf.append(UInt8(v & 0xFF))
+        }
+    }
+
+    private func setU32(_ v: UInt32, littleEndian: Bool, at offset: Int, in buf: inout [UInt8]) {
+        if littleEndian {
+            buf[offset] = UInt8(v & 0xFF)
+            buf[offset + 1] = UInt8((v >> 8) & 0xFF)
+            buf[offset + 2] = UInt8((v >> 16) & 0xFF)
+            buf[offset + 3] = UInt8((v >> 24) & 0xFF)
+        } else {
+            buf[offset] = UInt8((v >> 24) & 0xFF)
+            buf[offset + 1] = UInt8((v >> 16) & 0xFF)
+            buf[offset + 2] = UInt8((v >> 8) & 0xFF)
+            buf[offset + 3] = UInt8(v & 0xFF)
+        }
+    }
+
+    private func readU32(_ bytes: [UInt8], at offset: Int, littleEndian: Bool) -> UInt32 {
+        if littleEndian {
+            return UInt32(bytes[offset])
+                | (UInt32(bytes[offset + 1]) << 8)
+                | (UInt32(bytes[offset + 2]) << 16)
+                | (UInt32(bytes[offset + 3]) << 24)
+        }
+        return (UInt32(bytes[offset]) << 24)
+            | (UInt32(bytes[offset + 1]) << 16)
+            | (UInt32(bytes[offset + 2]) << 8)
+            | UInt32(bytes[offset + 3])
+    }
+
+    private func readU16(_ bytes: [UInt8], at offset: Int, littleEndian: Bool) -> UInt16 {
+        if littleEndian {
+            return UInt16(bytes[offset]) | (UInt16(bytes[offset + 1]) << 8)
+        }
+        return (UInt16(bytes[offset]) << 8) | UInt16(bytes[offset + 1])
+    }
+
+    private func appendIFD(
+        _ entries: [TIFFTestEntry],
+        nextIFDOffset: UInt32,
+        littleEndian: Bool,
+        into buf: inout [UInt8]
+    ) -> Int {
+        if buf.count % 2 != 0 { buf.append(0) }
+        let ifdOffset = buf.count
+        let sorted = entries.sorted { $0.tag < $1.tag }
+        writeU16(UInt16(sorted.count), littleEndian: littleEndian, into: &buf)
+        var patchOffsets: [(slotOffset: Int, data: [UInt8])] = []
+        for entry in sorted {
+            writeU16(entry.tag, littleEndian: littleEndian, into: &buf)
+            writeU16(entry.type, littleEndian: littleEndian, into: &buf)
+            writeU32(entry.count, littleEndian: littleEndian, into: &buf)
+            if entry.data.count <= 4 {
+                buf.append(contentsOf: entry.data)
+                if entry.data.count < 4 {
+                    buf.append(contentsOf: repeatElement(UInt8(0), count: 4 - entry.data.count))
+                }
+            } else {
+                let slot = buf.count
+                writeU32(0, littleEndian: littleEndian, into: &buf)
+                patchOffsets.append((slot, entry.data))
+            }
+        }
+        writeU32(nextIFDOffset, littleEndian: littleEndian, into: &buf)
+        for patch in patchOffsets {
+            if buf.count % 2 != 0 { buf.append(0) }
+            let dataOff = UInt32(buf.count)
+            buf.append(contentsOf: patch.data)
+            setU32(dataOff, littleEndian: littleEndian, at: patch.slotOffset, in: &buf)
+        }
+        return ifdOffset
+    }
+
+    private func makeRational(_ num: UInt32, _ den: UInt32, littleEndian: Bool) -> [UInt8] {
+        var b: [UInt8] = []
+        writeU32(num, littleEndian: littleEndian, into: &b)
+        writeU32(den, littleEndian: littleEndian, into: &b)
+        return b
+    }
+
+    private func makeShortBytes(_ v: UInt16, littleEndian: Bool) -> [UInt8] {
+        var b: [UInt8] = []
+        writeU16(v, littleEndian: littleEndian, into: &b)
+        return b
+    }
+
+    private func makeLongBytes(_ v: UInt32, littleEndian: Bool) -> [UInt8] {
+        var b: [UInt8] = []
+        writeU32(v, littleEndian: littleEndian, into: &b)
+        return b
+    }
+
+    private func makeVendorEXIFFieldTIFF(
+        littleEndian: Bool,
+        includeExifIFD: Bool = true,
+        existingMakerNote: [UInt8]? = nil,
+        includeIFD1Thumbnail: Bool = true
+    ) -> Data {
+        var buf: [UInt8] = littleEndian ? [0x49, 0x49] : [0x4D, 0x4D]
+        writeU16(0x002A, littleEndian: littleEndian, into: &buf)
+        writeU32(8, littleEndian: littleEndian, into: &buf) // IFD0 at offset 8
+
+        let makeBytes = Array("GenericVendor\0".utf8)
+        let modelBytes = Array("Model X\0".utf8)
+        let gpsOffsetPlaceholderIndex: Int
+        let exifOffsetPlaceholderIndex: Int?
+        let ifd1OffsetPlaceholderIndex: Int
+
+        var ifd0Entries: [TIFFTestEntry] = [
+            TIFFTestEntry(tag: 0x010F, type: 2, count: UInt32(makeBytes.count), data: makeBytes),
+            TIFFTestEntry(tag: 0x0110, type: 2, count: UInt32(modelBytes.count), data: modelBytes),
+            TIFFTestEntry(tag: 0x0112, type: 3, count: 1, data: makeShortBytes(6, littleEndian: littleEndian)),
+            TIFFTestEntry(tag: 0x8825, type: 4, count: 1, data: makeLongBytes(0, littleEndian: littleEndian)),
+        ]
+        if includeExifIFD {
+            ifd0Entries.append(
+                TIFFTestEntry(tag: 0x8769, type: 4, count: 1, data: makeLongBytes(0, littleEndian: littleEndian))
+            )
+        }
+        ifd0Entries.sort { $0.tag < $1.tag }
+
+        writeU16(UInt16(ifd0Entries.count), littleEndian: littleEndian, into: &buf)
+        var dataPatches: [(slot: Int, data: [UInt8])] = []
+        var exifSlot: Int?
+        var gpsSlot = 0
+        for entry in ifd0Entries {
+            writeU16(entry.tag, littleEndian: littleEndian, into: &buf)
+            writeU16(entry.type, littleEndian: littleEndian, into: &buf)
+            writeU32(entry.count, littleEndian: littleEndian, into: &buf)
+            if entry.data.count <= 4 {
+                if entry.tag == 0x8769 { exifSlot = buf.count }
+                if entry.tag == 0x8825 { gpsSlot = buf.count }
+                buf.append(contentsOf: entry.data)
+                if entry.data.count < 4 {
+                    buf.append(contentsOf: repeatElement(UInt8(0), count: 4 - entry.data.count))
+                }
+            } else {
+                let slot = buf.count
+                writeU32(0, littleEndian: littleEndian, into: &buf)
+                dataPatches.append((slot, entry.data))
+            }
+        }
+        ifd1OffsetPlaceholderIndex = buf.count
+        writeU32(0, littleEndian: littleEndian, into: &buf)
+        exifOffsetPlaceholderIndex = exifSlot
+        gpsOffsetPlaceholderIndex = gpsSlot
+
+        for patch in dataPatches {
+            if buf.count % 2 != 0 { buf.append(0) }
+            let off = UInt32(buf.count)
+            buf.append(contentsOf: patch.data)
+            setU32(off, littleEndian: littleEndian, at: patch.slot, in: &buf)
+        }
+
+        // ExifIFD
+        if includeExifIFD, let eSlot = exifOffsetPlaceholderIndex {
+            let dtBytes = Array("2026:01:02 15:04:05\0".utf8)
+            var exifEntries: [TIFFTestEntry] = [
+                TIFFTestEntry(tag: 0x9003, type: 2, count: UInt32(dtBytes.count), data: dtBytes),
+                TIFFTestEntry(tag: 0xA002, type: 4, count: 1, data: makeLongBytes(64, littleEndian: littleEndian)),
+                TIFFTestEntry(tag: 0xA003, type: 4, count: 1, data: makeLongBytes(48, littleEndian: littleEndian)),
+            ]
+            if let existingMakerNote {
+                exifEntries.append(
+                    TIFFTestEntry(tag: 0x927C, type: 7, count: UInt32(existingMakerNote.count), data: existingMakerNote)
+                )
+            }
+            let exifOff = appendIFD(exifEntries, nextIFDOffset: 0, littleEndian: littleEndian, into: &buf)
+            setU32(UInt32(exifOff), littleEndian: littleEndian, at: eSlot, in: &buf)
+        }
+
+        // GPS IFD
+        var latBytes: [UInt8] = []
+        latBytes.append(contentsOf: makeRational(35, 1, littleEndian: littleEndian))
+        latBytes.append(contentsOf: makeRational(40, 1, littleEndian: littleEndian))
+        latBytes.append(contentsOf: makeRational(5232, 100, littleEndian: littleEndian))
+        var lonBytes: [UInt8] = []
+        lonBytes.append(contentsOf: makeRational(139, 1, littleEndian: littleEndian))
+        lonBytes.append(contentsOf: makeRational(46, 1, littleEndian: littleEndian))
+        lonBytes.append(contentsOf: makeRational(156, 100, littleEndian: littleEndian))
+        let gpsEntries: [TIFFTestEntry] = [
+            TIFFTestEntry(tag: 0x0001, type: 2, count: 2, data: Array("N\0".utf8)),
+            TIFFTestEntry(tag: 0x0002, type: 5, count: 3, data: latBytes),
+            TIFFTestEntry(tag: 0x0003, type: 2, count: 2, data: Array("E\0".utf8)),
+            TIFFTestEntry(tag: 0x0004, type: 5, count: 3, data: lonBytes),
+        ]
+        let gpsOff = appendIFD(gpsEntries, nextIFDOffset: 0, littleEndian: littleEndian, into: &buf)
+        setU32(UInt32(gpsOff), littleEndian: littleEndian, at: gpsOffsetPlaceholderIndex, in: &buf)
+
+        // Minimal IFD1 sentinel entry to verify IFD1 pointer preservation when IFD0 is relocated.
+        if includeIFD1Thumbnail {
+            let ifd1Entries: [TIFFTestEntry] = [
+                TIFFTestEntry(tag: 0x0103, type: 3, count: 1, data: makeShortBytes(6, littleEndian: littleEndian)),
+            ]
+            let ifd1Off = appendIFD(ifd1Entries, nextIFDOffset: 0, littleEndian: littleEndian, into: &buf)
+            setU32(UInt32(ifd1Off), littleEndian: littleEndian, at: ifd1OffsetPlaceholderIndex, in: &buf)
+        }
+
+        return Data(buf)
+    }
+
+    private func makePlainJPEGWithoutMetadata(width: Int = 64, height: Int = 48) -> Data {
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+        let context = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        context.setFillColor(red: 0.3, green: 0.7, blue: 0.4, alpha: 1.0)
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        let cgImage = context.makeImage()!
+
+        let out = NSMutableData()
+        let dest = CGImageDestinationCreateWithData(out, UTType.jpeg.identifier as CFString, 1, nil)!
+        CGImageDestinationAddImage(dest, cgImage, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(dest))
+        return out as Data
+    }
+
+    private func stripAPP1AndAPP2AndAPP13(from jpegData: Data) -> Data {
+        let bytes = [UInt8](jpegData)
+        var out = Data([0xFF, 0xD8])
+        var i = 2
+        while i + 4 <= bytes.count && bytes[i] == 0xFF {
+            let marker = bytes[i + 1]
+            if marker == 0xDA {
+                out.append(contentsOf: bytes[i...])
+                break
+            }
+            let segLen = (Int(bytes[i + 2]) << 8) | Int(bytes[i + 3])
+            let segEnd = i + 2 + segLen
+            if marker != 0xE1 && marker != 0xE2 && marker != 0xED {
+                out.append(contentsOf: bytes[i..<segEnd])
+            }
+            i = segEnd
+        }
+        return out
+    }
+
+    private func makeJPEGSegment(marker: UInt8, payload: Data) -> Data {
+        let segLen = UInt16(payload.count + 2)
+        var out = Data([0xFF, marker, UInt8(segLen >> 8), UInt8(segLen & 0xFF)])
+        out.append(payload)
+        return out
+    }
+
+    private func makeIPTCSegment(objectName: String = "Model X Shot", caption: String = "GenericVendor sample") -> Data {
+        var iptc = Data([0x1C, 0x01, 0x5A, 0x00, 0x03, 0x1B, 0x25, 0x47]) // UTF-8 coding
+        let nameBytes = Data(objectName.utf8)
+        iptc.append(contentsOf: [0x1C, 0x02, 0x05, UInt8(nameBytes.count >> 8), UInt8(nameBytes.count & 0xFF)])
+        iptc.append(nameBytes)
+        let capBytes = Data(caption.utf8)
+        iptc.append(contentsOf: [0x1C, 0x02, 0x78, UInt8(capBytes.count >> 8), UInt8(capBytes.count & 0xFF)])
+        iptc.append(capBytes)
+
+        var payload = Data("Photoshop 3.0\0".utf8)
+        payload.append(contentsOf: "8BIM".utf8)
+        payload.append(contentsOf: [0x04, 0x04, 0x00, 0x00]) // resource ID 0x0404 + empty pascal name
+        var sizeBE = UInt32(iptc.count).bigEndian
+        withUnsafeBytes(of: &sizeBE) { payload.append(contentsOf: $0) }
+        payload.append(iptc)
+        if iptc.count % 2 != 0 { payload.append(0) }
+        return makeJPEGSegment(marker: 0xED, payload: payload)
+    }
+
+    private func makeMPFSegment() -> Data {
+        // Minimal APP2 MPF segment marker payload so byte-for-byte preservation can be asserted.
+        var payload = Data("MPF\0".utf8)
+        payload.append(contentsOf: [0x4D, 0x4D, 0x00, 0x2A, 0x00, 0x00, 0x00, 0x08])
+        payload.append(contentsOf: [0x00, 0x01, 0xB0, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x04])
+        payload.append(contentsOf: Array("0100".utf8))
+        payload.append(contentsOf: [0x00, 0x00, 0x00, 0x00])
+        return makeJPEGSegment(marker: 0xE2, payload: payload)
+    }
+
+    private func injectJPEGSegmentsAfterSOI(jpegData: Data, segments: [Data]) -> Data {
+        var out = Data(jpegData[0..<2])
+        for seg in segments {
+            out.append(seg)
+        }
+        out.append(jpegData[2...])
+        return out
+    }
+
+    private func extractJPEGSegmentPayloads(from jpegData: Data, marker targetMarker: UInt8) -> [Data] {
+        let bytes = [UInt8](jpegData)
+        var result: [Data] = []
+        var i = 2
+        while i + 4 <= bytes.count && bytes[i] == 0xFF {
+            let marker = bytes[i + 1]
+            if marker == 0xDA || marker == 0xD9 { break }
+            let segLen = (Int(bytes[i + 2]) << 8) | Int(bytes[i + 3])
+            let segEnd = i + 2 + segLen
+            guard segLen >= 2, segEnd <= bytes.count else { break }
+            if marker == targetMarker {
+                result.append(Data(bytes[(i + 4)..<segEnd]))
+            }
+            i = segEnd
+        }
+        return result
+    }
+
+    private func extractFirstExifIFD1Offset(from jpegData: Data) -> (littleEndian: Bool, ifd1Offset: UInt32)? {
+        for payload in extractJPEGSegmentPayloads(from: jpegData, marker: 0xE1) {
+            let prefix = Array("Exif\0\0".utf8)
+            guard payload.count >= prefix.count + 8, Array(payload.prefix(prefix.count)) == prefix else {
+                continue
+            }
+            let tiff = Array(payload.dropFirst(prefix.count))
+            let littleEndian: Bool
+            if tiff[0] == 0x49 && tiff[1] == 0x49 {
+                littleEndian = true
+            } else if tiff[0] == 0x4D && tiff[1] == 0x4D {
+                littleEndian = false
+            } else {
+                return nil
+            }
+            let ifd0Offset = Int(readU32(tiff, at: 4, littleEndian: littleEndian))
+            guard ifd0Offset + 2 <= tiff.count else { return nil }
+            let count = Int(readU16(tiff, at: ifd0Offset, littleEndian: littleEndian))
+            let nextOffPos = ifd0Offset + 2 + count * 12
+            guard nextOffPos + 4 <= tiff.count else { return nil }
+            return (littleEndian, readU32(tiff, at: nextOffPos, littleEndian: littleEndian))
+        }
+        return nil
+    }
+
+    func testVendorJPEGEXIFPatchVariantsPreserveMetadataMPFAndScanBytes() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let mp4URL = dir.appendingPathComponent("clip.mp4")
+        try await makeTestMP4(to: mp4URL)
+        let baseCleanJPEG = stripAPP1AndAPP2AndAPP13(from: makePlainJPEGWithoutMetadata())
+        let iptcSeg = makeIPTCSegment()
+        let mpfSeg = makeMPFSegment()
+        let expectedMPFPayload = extractJPEGSegmentPayloads(from: Data([0xFF, 0xD8]) + mpfSeg + Data([0xFF, 0xDA, 0x00, 0x02]), marker: 0xE2).first!
+
+        struct Case {
+            let name: String
+            let littleEndian: Bool
+            let hasExifSegment: Bool
+            let includeExifIFD: Bool
+            let existingMakerNote: [UInt8]?
+            let assetID: String
+            let expectSameSize: Bool
+            let expectVendorMetadata: Bool
+        }
+
+        let cases: [Case] = [
+            Case(
+                name: "le_large_vendor_makernote_inplace",
+                littleEndian: true,
+                hasExifSegment: true,
+                includeExifIFD: true,
+                existingMakerNote: Array("GenericVendorMakerNote".utf8) + Array(repeating: 0x42, count: 140),
+                assetID: "12345678-1234-4234-8234-1234567890AB",
+                expectSameSize: true,
+                expectVendorMetadata: true
+            ),
+            Case(
+                name: "be_short_vendor_makernote_append",
+                littleEndian: false,
+                hasExifSegment: true,
+                includeExifIFD: true,
+                existingMakerNote: Array("GV\0\u{01}SHORT_MN_12".utf8),
+                assetID: "SHORT-ID-9",
+                expectSameSize: false,
+                expectVendorMetadata: true
+            ),
+            Case(
+                name: "le_inline_vendor_makernote_append",
+                littleEndian: true,
+                hasExifSegment: true,
+                includeExifIFD: true,
+                existingMakerNote: [0x01, 0x02, 0x03],
+                assetID: "INLINE-MN-ID",
+                expectSameSize: false,
+                expectVendorMetadata: true
+            ),
+            Case(
+                name: "le_exif_ifd_without_makernote",
+                littleEndian: true,
+                hasExifSegment: true,
+                includeExifIFD: true,
+                existingMakerNote: nil,
+                assetID: "CUSTOM-NON-UUID-ID-VALUE-12345",
+                expectSameSize: false,
+                expectVendorMetadata: true
+            ),
+            Case(
+                name: "be_exif_without_exif_ifd_preserves_ifd1",
+                littleEndian: false,
+                hasExifSegment: true,
+                includeExifIFD: false,
+                existingMakerNote: nil,
+                assetID: "PHONE-X-LIVE-ID-77",
+                expectSameSize: false,
+                expectVendorMetadata: true
+            ),
+            Case(
+                name: "jpeg_without_exif_segment",
+                littleEndian: false,
+                hasExifSegment: false,
+                includeExifIFD: false,
+                existingMakerNote: nil,
+                assetID: "NO-EXIF-CUSTOM-ID",
+                expectSameSize: false,
+                expectVendorMetadata: false
+            ),
+        ]
+
+        for tc in cases {
+            var segments: [Data] = [iptcSeg, mpfSeg]
+            var origIFD1Offset: UInt32?
+            if tc.hasExifSegment {
+                let tiff = makeVendorEXIFFieldTIFF(
+                    littleEndian: tc.littleEndian,
+                    includeExifIFD: tc.includeExifIFD,
+                    existingMakerNote: tc.existingMakerNote,
+                    includeIFD1Thumbnail: true
+                )
+                var exifPayload = Data("Exif\0\0".utf8)
+                exifPayload.append(tiff)
+                segments.insert(makeJPEGSegment(marker: 0xE1, payload: exifPayload), at: 0)
+            }
+            let srcJPEG = injectJPEGSegmentsAfterSOI(jpegData: baseCleanJPEG, segments: segments)
+            if tc.hasExifSegment {
+                origIFD1Offset = extractFirstExifIFD1Offset(from: srcJPEG)?.ifd1Offset
+                XCTAssertNotNil(origIFD1Offset)
+                XCTAssertGreaterThan(origIFD1Offset ?? 0, 0)
+            }
+
+            let srcURL = dir.appendingPathComponent("\(tc.name).jpg")
+            try srcJPEG.write(to: srcURL)
+            let workDir = dir.appendingPathComponent("work-\(tc.name)", isDirectory: true)
+            let assembled = try await LivePhotoAssembler.assemble(
+                photoURL: srcURL,
+                videoURL: mp4URL,
+                workingDirectory: workDir,
+                assetIdentifier: tc.assetID
+            )
+
+            let outJPEG = try Data(contentsOf: assembled.photoURL)
+            XCTAssertEqual(
+                jpegScanPayload(srcJPEG),
+                jpegScanPayload(outJPEG),
+                "Scan payload must remain byte-for-byte identical for \(tc.name)"
+            )
+            XCTAssertEqual(
+                extractJPEGSegmentPayloads(from: outJPEG, marker: 0xE2).first,
+                expectedMPFPayload,
+                "APP2 MPF payload must remain byte-for-byte identical for \(tc.name)"
+            )
+            if tc.expectSameSize {
+                XCTAssertEqual(outJPEG.count, srcJPEG.count, "In-place MakerNote overwrite must keep file size unchanged for \(tc.name)")
+            }
+
+            let imgSource = try XCTUnwrap(CGImageSourceCreateWithURL(assembled.photoURL as CFURL, nil))
+            let props = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(imgSource, 0, nil) as? [CFString: Any])
+            let makerApple = props[kCGImagePropertyMakerAppleDictionary] as? [String: Any]
+            XCTAssertEqual(makerApple?["17"] as? String, tc.assetID, "MakerApple[17] mismatch for \(tc.name)")
+
+            if tc.expectVendorMetadata {
+                let tiff = try XCTUnwrap(props[kCGImagePropertyTIFFDictionary] as? [CFString: Any], "TIFF missing for \(tc.name)")
+                XCTAssertEqual(tiff[kCGImagePropertyTIFFMake] as? String, "GenericVendor", "Make mismatch for \(tc.name)")
+                XCTAssertEqual(tiff[kCGImagePropertyTIFFModel] as? String, "Model X", "Model mismatch for \(tc.name)")
+                XCTAssertEqual(props[kCGImagePropertyOrientation] as? Int, 6, "Orientation mismatch for \(tc.name)")
+
+                let gps = try XCTUnwrap(props[kCGImagePropertyGPSDictionary] as? [CFString: Any], "GPS missing for \(tc.name)")
+                XCTAssertEqual(gps[kCGImagePropertyGPSLatitude] as? Double ?? 0, 35.6812, accuracy: 0.01)
+
+                if tc.includeExifIFD {
+                    let exif = try XCTUnwrap(props[kCGImagePropertyExifDictionary] as? [CFString: Any], "Exif missing for \(tc.name)")
+                    XCTAssertEqual(exif[kCGImagePropertyExifDateTimeOriginal] as? String, "2026:01:02 15:04:05")
+                }
+
+                let iptc = try XCTUnwrap(props[kCGImagePropertyIPTCDictionary] as? [CFString: Any], "IPTC missing for \(tc.name)")
+                XCTAssertEqual(iptc[kCGImagePropertyIPTCObjectName] as? String, "Model X Shot", "IPTC ObjectName missing for \(tc.name)")
+                XCTAssertEqual(iptc[kCGImagePropertyIPTCCaptionAbstract] as? String, "GenericVendor sample", "IPTC Caption missing for \(tc.name)")
+
+                let outIFD1Offset = extractFirstExifIFD1Offset(from: outJPEG)?.ifd1Offset
+                XCTAssertEqual(outIFD1Offset, origIFD1Offset, "IFD1 thumbnail pointer must be preserved for \(tc.name)")
+            }
+        }
+    }
+
+    func testVendorJPEGMotionPhotoMicroVideoAndV1AndPairPreserveMakerApple17() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let mp4URL = dir.appendingPathComponent("clip.mp4")
+        try await makeTestMP4(to: mp4URL)
+        let mp4Data = try Data(contentsOf: mp4URL)
+
+        let baseCleanJPEG = stripAPP1AndAPP2AndAPP13(from: makePlainJPEGWithoutMetadata())
+        let vendorTIFF = makeVendorEXIFFieldTIFF(
+            littleEndian: true,
+            includeExifIFD: true,
+            existingMakerNote: Array("GenericVendorMN_".utf8) + Array(repeating: 0x33, count: 96),
+            includeIFD1Thumbnail: true
+        )
+        var exifPayload = Data("Exif\0\0".utf8)
+        exifPayload.append(vendorTIFF)
+        let vendorJPEG = injectJPEGSegmentsAfterSOI(
+            jpegData: baseCleanJPEG,
+            segments: [
+                makeJPEGSegment(marker: 0xE1, payload: exifPayload),
+                makeIPTCSegment(),
+                makeMPFSegment(),
+            ]
+        )
+
+        // 1. MicroVideo
+        let microXMP = """
+        <x:xmpmeta xmlns:x="adobe:ns:meta/">
+          <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+            <rdf:Description xmlns:GCamera="http://ns.google.com/photos/1.0/camera/"
+              GCamera:MicroVideo="1"
+              GCamera:MicroVideoOffset="\(mp4Data.count)"
+              GCamera:MicroVideoPresentationTimestampUs="20000"/>
+          </rdf:RDF>
+        </x:xmpmeta>
+        """
+        var microBytes = injectJPEGXMP(jpegData: vendorJPEG, xmpXML: microXMP)
+        microBytes.append(mp4Data)
+        let microURL = dir.appendingPathComponent("vendor_micro.jpg")
+        try microBytes.write(to: microURL)
+
+        let microWork = dir.appendingPathComponent("work-vendor-micro", isDirectory: true)
+        let microExtracted = try XCTUnwrap(try MotionPhotoParser.parseAndExtract(fileURL: microURL, workingDirectory: microWork))
+        let microAssembled = try await LivePhotoAssembler.assemble(
+            photoURL: microExtracted.primaryURL,
+            videoURL: microExtracted.videoURL,
+            workingDirectory: microWork,
+            presentationTimestampUs: microExtracted.layout.presentationTimestampUs,
+            assetIdentifier: "GV-MICRO-123"
+        )
+        XCTAssertEqual(jpegScanPayload(try Data(contentsOf: microExtracted.primaryURL)), jpegScanPayload(try Data(contentsOf: microAssembled.photoURL)))
+        let microProps = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(CGImageSourceCreateWithURL(microAssembled.photoURL as CFURL, nil)!, 0, nil) as? [CFString: Any])
+        XCTAssertEqual((microProps[kCGImagePropertyMakerAppleDictionary] as? [String: Any])?["17"] as? String, "GV-MICRO-123")
+        XCTAssertEqual((microProps[kCGImagePropertyTIFFDictionary] as? [CFString: Any])?[kCGImagePropertyTIFFMake] as? String, "GenericVendor")
+
+        // 2. MotionPhoto v1
+        let v1XMP = """
+        <x:xmpmeta xmlns:x="adobe:ns:meta/">
+          <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+            <rdf:Description xmlns:GCamera="http://ns.google.com/photos/1.0/camera/"
+              xmlns:Container="http://ns.google.com/photos/1.0/container/"
+              xmlns:Item="http://ns.google.com/photos/1.0/container/item/"
+              GCamera:MotionPhoto="1"
+              GCamera:MotionPhotoVersion="1">
+              <Container:Directory>
+                <rdf:Seq>
+                  <rdf:li rdf:parseType="Resource">
+                    <Container:Item Item:Semantic="Primary" Item:Mime="image/jpeg"/>
+                  </rdf:li>
+                  <rdf:li rdf:parseType="Resource">
+                    <Container:Item Item:Semantic="MotionPhoto" Item:Mime="video/mp4" Item:Length="\(mp4Data.count)"/>
+                  </rdf:li>
+                </rdf:Seq>
+              </Container:Directory>
+            </rdf:Description>
+          </rdf:RDF>
+        </x:xmpmeta>
+        """
+        var v1Bytes = injectJPEGXMP(jpegData: vendorJPEG, xmpXML: v1XMP)
+        v1Bytes.append(mp4Data)
+        let v1URL = dir.appendingPathComponent("vendor_v1.jpg")
+        try v1Bytes.write(to: v1URL)
+
+        let v1Work = dir.appendingPathComponent("work-vendor-v1", isDirectory: true)
+        let v1Extracted = try XCTUnwrap(try MotionPhotoParser.parseAndExtract(fileURL: v1URL, workingDirectory: v1Work))
+        let v1Assembled = try await LivePhotoAssembler.assemble(
+            photoURL: v1Extracted.primaryURL,
+            videoURL: v1Extracted.videoURL,
+            workingDirectory: v1Work,
+            assetIdentifier: "GV-V1-456"
+        )
+        XCTAssertEqual(jpegScanPayload(try Data(contentsOf: v1Extracted.primaryURL)), jpegScanPayload(try Data(contentsOf: v1Assembled.photoURL)))
+        let v1Props = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(CGImageSourceCreateWithURL(v1Assembled.photoURL as CFURL, nil)!, 0, nil) as? [CFString: Any])
+        XCTAssertEqual((v1Props[kCGImagePropertyMakerAppleDictionary] as? [String: Any])?["17"] as? String, "GV-V1-456")
+        XCTAssertEqual((v1Props[kCGImagePropertyTIFFDictionary] as? [CFString: Any])?[kCGImagePropertyTIFFModel] as? String, "Model X")
+
+        // 3. Live Photo Pair
+        let pairPhotoURL = dir.appendingPathComponent("PhoneX_01.jpg")
+        try vendorJPEG.write(to: pairPhotoURL)
+        let pairWork = dir.appendingPathComponent("work-vendor-pair", isDirectory: true)
+        let pairPlan = try await MediaImportPlanner.prepare(
+            req: IngestRequest(
+                mediaType: .mediaTypeLivePhotoPair,
+                filename: "PhoneX_01.jpg",
+                primaryTempPath: pairPhotoURL.path,
+                companionFilename: "PhoneX_01.mp4",
+                companionTempPath: mp4URL.path,
+                takenAt: Date(),
+                gps: nil,
+                strippedStatic: false
+            ),
+            workingDirectory: pairWork
+        )
+        XCTAssertFalse(pairPlan.degradedStatic)
+        guard case .livePhoto(let outPhoto, _, _, let outMov, _, _) = pairPlan.kind else {
+            return XCTFail("Expected .livePhoto plan for vendor JPEG pair")
+        }
+        let pairID = outPhoto.deletingPathExtension().lastPathComponent.replacingOccurrences(of: "live-", with: "")
+        let pairProps = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(CGImageSourceCreateWithURL(outPhoto as CFURL, nil)!, 0, nil) as? [CFString: Any])
+        XCTAssertEqual((pairProps[kCGImagePropertyMakerAppleDictionary] as? [String: Any])?["17"] as? String, pairID)
+        XCTAssertEqual((pairProps[kCGImagePropertyTIFFDictionary] as? [CFString: Any])?[kCGImagePropertyTIFFMake] as? String, "GenericVendor")
+        XCTAssertEqual(jpegScanPayload(vendorJPEG), jpegScanPayload(try Data(contentsOf: outPhoto)))
+        let movAsset = AVURLAsset(url: outMov)
+        let movMeta = try await movAsset.load(.metadata)
+        let movIDItem = try XCTUnwrap(movMeta.first { ($0.key as? String) == LivePhotoAssembler.contentIdentifierKey })
+        let movID = try await movIDItem.load(.stringValue)
+        XCTAssertEqual(movID, pairID)
+    }
+
+    func testVendorHEICPreservesMetadataAndMakerApple17() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let heicURL = dir.appendingPathComponent("vendor.heic")
+        let mp4URL = dir.appendingPathComponent("clip.mp4")
+        try await makeTestMP4(to: mp4URL)
+
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+        let context = CGContext(
+            data: nil,
+            width: 64,
+            height: 48,
+            bitsPerComponent: 8,
+            bytesPerRow: 64 * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        context.setFillColor(red: 0.8, green: 0.3, blue: 0.2, alpha: 1.0)
+        context.fill(CGRect(x: 0, y: 0, width: 64, height: 48))
+        let cgImage = context.makeImage()!
+
+        let destination = CGImageDestinationCreateWithURL(heicURL as CFURL, UTType.heic.identifier as CFString, 1, nil)!
+        let props: [CFString: Any] = [
+            kCGImagePropertyOrientation: 6,
+            kCGImagePropertyTIFFDictionary: [
+                kCGImagePropertyTIFFMake: "GenericVendor",
+                kCGImagePropertyTIFFModel: "Phone X",
+            ],
+            kCGImagePropertyExifDictionary: [
+                kCGImagePropertyExifDateTimeOriginal: "2026:01:02 15:04:05",
+            ],
+            kCGImagePropertyGPSDictionary: [
+                kCGImagePropertyGPSLatitudeRef: "N",
+                kCGImagePropertyGPSLatitude: 35.6812,
+                kCGImagePropertyGPSLongitudeRef: "E",
+                kCGImagePropertyGPSLongitude: 139.7671,
+            ],
+        ]
+        CGImageDestinationAddImage(destination, cgImage, props as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+
+        let workDir = dir.appendingPathComponent("work-vendor-heic", isDirectory: true)
+        let heicID = "12345678-1234-4234-8234-HEICVENDOR01"
+        let assembled = try await LivePhotoAssembler.assemble(
+            photoURL: heicURL,
+            videoURL: mp4URL,
+            workingDirectory: workDir,
+            assetIdentifier: heicID
+        )
+        let outProps = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(CGImageSourceCreateWithURL(assembled.photoURL as CFURL, nil)!, 0, nil) as? [CFString: Any])
+        XCTAssertEqual((outProps[kCGImagePropertyMakerAppleDictionary] as? [String: Any])?["17"] as? String, heicID)
+        let tiff = try XCTUnwrap(outProps[kCGImagePropertyTIFFDictionary] as? [CFString: Any])
+        XCTAssertEqual(tiff[kCGImagePropertyTIFFMake] as? String, "GenericVendor")
+        XCTAssertEqual(tiff[kCGImagePropertyTIFFModel] as? String, "Phone X")
+        XCTAssertEqual(outProps[kCGImagePropertyOrientation] as? Int, 6)
+        XCTAssertNotNil(outProps[kCGImagePropertyGPSDictionary])
+        XCTAssertEqual((outProps[kCGImagePropertyExifDictionary] as? [CFString: Any])?[kCGImagePropertyExifDateTimeOriginal] as? String, "2026:01:02 15:04:05")
+    }
+
+    // MARK: - F-02 Post-Write Hard Verification & Cleanup Tests
+
+    func testAssembleVerificationFailureThrowsAndCleansOutputs() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let jpegURL = dir.appendingPathComponent("src.jpg")
+        let mp4URL = dir.appendingPathComponent("src.mp4")
+        try makeTestImage(uti: .jpeg, to: jpegURL)
+        try await makeTestMP4(to: mp4URL)
+
+        let workDir = dir.appendingPathComponent("work-verify-fail", isDirectory: true)
+        let testID = "VERIFY-FAIL-ID-01"
+        let expectedPhoto = workDir.appendingPathComponent("live-\(testID).jpeg")
+        let expectedPhotoJPG = workDir.appendingPathComponent("live-\(testID).jpg")
+        let expectedMov = workDir.appendingPathComponent("live-\(testID).mov")
+
+        do {
+            _ = try await LivePhotoAssembler.assemble(
+                photoURL: jpegURL,
+                videoURL: mp4URL,
+                workingDirectory: workDir,
+                assetIdentifier: testID,
+                postAssembleVerifier: { _, _, _ in
+                    throw LivePhotoAssemblerError.imageVerificationFailed("simulated MakerApple[17] mismatch")
+                }
+            )
+            XCTFail("Expected LivePhotoAssemblerError.imageVerificationFailed")
+        } catch let error as LivePhotoAssemblerError {
+            guard case .imageVerificationFailed(let detail) = error else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+            XCTAssertTrue(detail.contains("MakerApple"))
+        }
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: expectedPhoto.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: expectedPhotoJPG.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: expectedMov.path))
+        let leftovers = (try? FileManager.default.contentsOfDirectory(atPath: workDir.path)) ?? []
+        XCTAssertTrue(leftovers.isEmpty, "Temporary output files must be deleted on verification failure, got \(leftovers)")
+    }
+
+    func testVerifyAssembledLivePhotoRejectsMismatchedPhotoAndMovie() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let jpegURL = dir.appendingPathComponent("src.jpg")
+        let mp4URL = dir.appendingPathComponent("src.mp4")
+        try makeTestImage(uti: .jpeg, to: jpegURL)
+        try await makeTestMP4(to: mp4URL)
+
+        let workDir = dir.appendingPathComponent("work-verify-good", isDirectory: true)
+        let assembled = try await LivePhotoAssembler.assemble(
+            photoURL: jpegURL,
+            videoURL: mp4URL,
+            workingDirectory: workDir,
+            assetIdentifier: "GOOD-ID-42"
+        )
+
+        // 1. Mismatched image MakerApple["17"] (including plain image without MakerNote)
+        do {
+            try await LivePhotoAssembler.verifyAssembledLivePhoto(
+                photoURL: jpegURL,
+                videoURL: assembled.videoURL,
+                assetIdentifier: "GOOD-ID-42"
+            )
+            XCTFail("Expected image verification failure for image without MakerApple[17]")
+        } catch let error as LivePhotoAssemblerError {
+            guard case .imageVerificationFailed = error else {
+                return XCTFail("Expected imageVerificationFailed, got \(error)")
+            }
+        }
+
+        // 2. Mismatched asset identifier against assembled photo
+        do {
+            try await LivePhotoAssembler.verifyAssembledLivePhoto(
+                photoURL: assembled.photoURL,
+                videoURL: assembled.videoURL,
+                assetIdentifier: "DIFFERENT-ID"
+            )
+            XCTFail("Expected image verification failure for mismatched ID")
+        } catch let error as LivePhotoAssemblerError {
+            guard case .imageVerificationFailed(let detail) = error else {
+                return XCTFail("Expected imageVerificationFailed, got \(error)")
+            }
+            XCTAssertTrue(detail.contains("GOOD-ID-42"))
+        }
+
+        // 3. Movie missing content.identifier & still-image-time
+        do {
+            try await LivePhotoAssembler.verifyAssembledLivePhoto(
+                photoURL: assembled.photoURL,
+                videoURL: mp4URL,
+                assetIdentifier: "GOOD-ID-42"
+            )
+            XCTFail("Expected movie verification failure for raw MP4")
+        } catch let error as LivePhotoAssemblerError {
+            guard case .movieVerificationFailed = error else {
+                return XCTFail("Expected movieVerificationFailed, got \(error)")
+            }
+        }
+    }
+
+    func testJPEGMakerNoteBinaryLayoutAndInPlaceFallback() throws {
+        // Short ID (<= 4 bytes including NUL) is inlined at offset 24..27.
+        let inlineMN = LivePhotoAssembler.buildAppleMakerNote(assetIdentifier: "AB")
+        XCTAssertEqual(Array(inlineMN[0..<10]), Array("Apple iOS\0".utf8))
+        XCTAssertEqual(Array(inlineMN[10..<12]), [0x00, 0x01])
+        XCTAssertEqual(Array(inlineMN[12..<14]), [0x4D, 0x4D])
+        XCTAssertEqual(Array(inlineMN[14..<16]), [0x00, 0x01])
+        XCTAssertEqual(Array(inlineMN[16..<18]), [0x00, 0x11])
+        XCTAssertEqual(Array(inlineMN[18..<20]), [0x00, 0x02])
+        XCTAssertEqual(Array(inlineMN[20..<24]), [0x00, 0x00, 0x00, 0x03]) // "AB\0"
+        XCTAssertEqual(Array(inlineMN[24..<28]), [0x41, 0x42, 0x00, 0x00])
+        XCTAssertEqual(Array(inlineMN[28..<32]), [0x00, 0x00, 0x00, 0x00])
+        XCTAssertEqual(inlineMN.count, 32)
+
+        // Longer ID (> 4 bytes including NUL) uses offset 0x20 relative to "Apple iOS\0".
+        let longID = "MODEL-X-123"
+        let longMN = LivePhotoAssembler.buildAppleMakerNote(assetIdentifier: longID)
+        let expectedLen = longID.utf8.count + 1
+        XCTAssertEqual(Array(longMN[20..<24]), [0x00, 0x00, 0x00, UInt8(expectedLen)])
+        XCTAssertEqual(Array(longMN[24..<28]), [0x00, 0x00, 0x00, 0x20])
+        XCTAssertEqual(Array(longMN[32...]), Array((longID + "\0").utf8))
+    }
+
+    // MARK: - F-03 Two-Stage degradeReason Tests
+
+    func testDegradeReasonCapturedAcrossPlannerCommitterAndImporter() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let jpegURL = dir.appendingPathComponent("plain.jpg")
+        try makeTestImage(uti: .jpeg, to: jpegURL)
+
+        // 1. motion_photo_parse stage preserves concrete parser reason (missing_xmp).
+        let parsePlan = try await MediaImportPlanner.prepare(
+            req: IngestRequest(
+                mediaType: .mediaTypeMotionPhoto,
+                filename: "plain.jpg",
+                primaryTempPath: jpegURL.path,
+                companionFilename: "",
+                companionTempPath: "",
+                takenAt: Date(),
+                gps: nil,
+                strippedStatic: false
+            ),
+            workingDirectory: dir.appendingPathComponent("work-parse-reason", isDirectory: true)
+        )
+        XCTAssertTrue(parsePlan.degradedStatic)
+        let parseReason = try XCTUnwrap(parsePlan.degradeReason)
+        XCTAssertTrue(parseReason.contains("[motion_photo_parse]"), "Got: \(parseReason)")
+        XCTAssertTrue(parseReason.contains("missing_xmp"), "Parser reason must be forwarded, got: \(parseReason)")
+
+        // 2. stripped_static == true must NOT record degradeReason.
+        let strippedPlan = try await MediaImportPlanner.prepare(
+            req: IngestRequest(
+                mediaType: .mediaTypeMotionPhoto,
+                filename: "stripped.jpg",
+                primaryTempPath: jpegURL.path,
+                companionFilename: "",
+                companionTempPath: "",
+                takenAt: Date(),
+                gps: nil,
+                strippedStatic: true
+            ),
+            workingDirectory: dir.appendingPathComponent("work-stripped-reason", isDirectory: true)
+        )
+        XCTAssertFalse(strippedPlan.degradedStatic)
+        XCTAssertNil(strippedPlan.degradeReason)
+
+        // 3. assemble_live_photo stage (live_photo_pair with corrupt video).
+        let badVideoURL = dir.appendingPathComponent("corrupt.mp4")
+        try Data("not a valid movie".utf8).write(to: badVideoURL)
+        let pairPlan = try await MediaImportPlanner.prepare(
+            req: IngestRequest(
+                mediaType: .mediaTypeLivePhotoPair,
+                filename: "plain.jpg",
+                primaryTempPath: jpegURL.path,
+                companionFilename: "corrupt.mp4",
+                companionTempPath: badVideoURL.path,
+                takenAt: Date(),
+                gps: nil,
+                strippedStatic: false
+            ),
+            workingDirectory: dir.appendingPathComponent("work-assemble-reason", isDirectory: true)
+        )
+        XCTAssertTrue(pairPlan.degradedStatic)
+        let assembleReason = try XCTUnwrap(pairPlan.degradeReason)
+        XCTAssertTrue(assembleReason.contains("[assemble_live_photo]"), "Got: \(assembleReason)")
+
+        // 4. perform_changes stage (PhotoKit createAsset fails on live photo, fallback static succeeds).
+        let movURL = dir.appendingPathComponent("live.mov")
+        try Data("mov".utf8).write(to: movURL)
+        let mockCommitFail = MockPhotoLibraryClient(createBehavior: { attempt, _ in
+            if attempt == 1 {
+                throw NSError(domain: "PHPhotosErrorDomain", code: 3301, userInfo: [
+                    NSLocalizedDescriptionKey: "Live photo rejected by Photos",
+                ])
+            }
+            return "LOCAL-ID-DEGRADED"
+        })
+        let committer = PhotoKitCommitter(albumTitle: PhotoKitImporter.albumTitle, client: mockCommitFail)
+        let livePlan = MediaImportPlanner.ImportPlan(
+            kind: .livePhoto(
+                photoURL: jpegURL,
+                photoFilename: "live.jpg",
+                photoUTI: UTType.jpeg.identifier,
+                videoURL: movURL,
+                videoFilename: "live.mov",
+                videoUTI: UTType.quickTimeMovie.identifier
+            ),
+            degradedStatic: false,
+            fallbackStaticPhoto: MediaImportPlanner.StagedInput(
+                url: jpegURL,
+                originalFilename: "live.jpg",
+                uniformTypeIdentifier: UTType.jpeg.identifier
+            )
+        )
+        let req = IngestRequest(
+            mediaType: .mediaTypeLivePhotoPair,
+            filename: "live.jpg",
+            primaryTempPath: jpegURL.path,
+            companionFilename: "live.mov",
+            companionTempPath: movURL.path,
+            takenAt: Date(),
+            gps: nil,
+            strippedStatic: false
+        )
+        let commitResult = try await committer.commit(plan: livePlan, req: req)
+        XCTAssertTrue(commitResult.degradedStatic)
+        let commitReason = try XCTUnwrap(commitResult.degradeReason)
+        XCTAssertTrue(commitReason.contains("[perform_changes]"), "Got: \(commitReason)")
+        XCTAssertTrue(commitReason.contains("Live photo rejected by Photos"), "Got: \(commitReason)")
+
+        // 5. Committer forwards prepare-stage degradeReason verbatim.
+        let mockOK = MockPhotoLibraryClient(createBehavior: { _, _ in "LOCAL-ID-PLAN-DEGRADED" })
+        let passThroughCommitter = PhotoKitCommitter(albumTitle: PhotoKitImporter.albumTitle, client: mockOK)
+        let passResult = try await passThroughCommitter.commit(
+            plan: parsePlan,
+            req: IngestRequest(
+                mediaType: .mediaTypeMotionPhoto,
+                filename: "plain.jpg",
+                primaryTempPath: jpegURL.path,
+                companionFilename: "",
+                companionTempPath: "",
+                takenAt: Date(),
+                gps: nil,
+                strippedStatic: false
+            )
+        )
+        XCTAssertTrue(passResult.degradedStatic)
+        XCTAssertEqual(passResult.degradeReason, parseReason)
+
+        // 6. Importer end-to-end returns IngestResponse.degradeReason.
+        let importer = PhotoKitImporter(client: mockOK)
+        let degradedResp = try await importer.ingest(req: IngestRequest(
+            mediaType: .mediaTypeMotionPhoto,
+            filename: "plain.jpg",
+            primaryTempPath: jpegURL.path,
+            companionFilename: "",
+            companionTempPath: "",
+            takenAt: Date(),
+            gps: nil,
+            strippedStatic: false
+        ))
+        XCTAssertTrue(degradedResp.degradedStatic)
+        XCTAssertTrue(degradedResp.degradeReason.contains("[motion_photo_parse]"))
+        XCTAssertTrue(degradedResp.degradeReason.contains("missing_xmp"))
+
+        let cleanResp = try await importer.ingest(req: IngestRequest(
+            mediaType: .mediaTypePhoto,
+            filename: "plain.jpg",
+            primaryTempPath: jpegURL.path,
+            companionFilename: "",
+            companionTempPath: "",
+            takenAt: Date(),
+            gps: nil,
+            strippedStatic: false
+        ))
+        XCTAssertFalse(cleanResp.degradedStatic)
+        XCTAssertEqual(cleanResp.degradeReason, "")
+    }
 }
 
 private actor MockPhotoLibraryClient: PhotoLibraryClient {
