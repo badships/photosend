@@ -51,6 +51,7 @@ data class MediaFileRef(
     val relativeFolder: String,
     val uriString: String,
     val openInputStream: () -> InputStream,
+    val dateModifiedSeconds: Long = 0L,
 )
 
 /**

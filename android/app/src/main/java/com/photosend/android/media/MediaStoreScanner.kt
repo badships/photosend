@@ -6,14 +6,20 @@ import android.content.Context
 import android.net.Uri
 import android.provider.MediaStore
 import com.photosend.android.model.DEFAULT_SELECTED_FOLDERS
+import com.photosend.android.model.InMemoryMediaProbeCache
 import com.photosend.android.model.MediaCandidate
 import com.photosend.android.model.MediaFileRef
 import com.photosend.android.model.MediaFolderInfo
+import com.photosend.android.model.MediaProbeCache
+import com.photosend.android.model.MediaProbeCacheEntry
 import com.photosend.android.model.MediaScanner
 import com.photosend.android.model.MotionPhotoProcessor
+import com.photosend.android.protocol.GpsCoordinates
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.BufferedInputStream
 import java.io.FileNotFoundException
+import java.io.IOException
 import java.io.InputStream
 
 /**
@@ -28,7 +34,12 @@ class MediaStoreScanner(
     private val context: Context,
     private val motionPhotoProcessor: MotionPhotoProcessor = MotionPhotoParser(),
     private val exifMetadataReader: ExifMetadataReader = ExifMetadataReader(),
-    private val pairingEngine: MediaPairingEngine = MediaPairingEngine(motionPhotoProcessor),
+    private val videoMetadataReader: VideoMetadataReader = VideoMetadataReader(),
+    private val probeCache: MediaProbeCache = InMemoryMediaProbeCache(),
+    private val pairingEngine: MediaPairingEngine = MediaPairingEngine(
+        motionPhotoProcessor = motionPhotoProcessor,
+        probeCache = probeCache,
+    ),
 ) : MediaScanner {
 
     override suspend fun scanCandidates(
@@ -124,9 +135,14 @@ class MediaStoreScanner(
 
                 val mimeType = if (mimeIdx >= 0) c.getString(mimeIdx) ?: "image/*" else "image/*"
                 val sizeBytes = if (sizeIdx >= 0) c.getLong(sizeIdx).coerceAtLeast(0L) else 0L
+                val dateModifiedSec = if (modifiedIdx >= 0 && !c.isNull(modifiedIdx)) {
+                    c.getLong(modifiedIdx).coerceAtLeast(0L)
+                } else {
+                    0L
+                }
                 val fallbackTimestampMs = resolveFallbackTimestampMs(
                     dateTakenMs = if (takenIdx >= 0 && !c.isNull(takenIdx)) c.getLong(takenIdx) else 0L,
-                    dateModifiedSec = if (modifiedIdx >= 0 && !c.isNull(modifiedIdx)) c.getLong(modifiedIdx) else 0L,
+                    dateModifiedSec = dateModifiedSec,
                     dateAddedSec = if (addedIdx >= 0 && !c.isNull(addedIdx)) c.getLong(addedIdx) else 0L,
                 )
 
@@ -138,18 +154,9 @@ class MediaStoreScanner(
                     relativeFolder = normalizedFolder,
                     uriString = contentUri.toString(),
                     openInputStream = { openOriginalOrFallback(resolver, contentUri) },
+                    dateModifiedSeconds = dateModifiedSec,
                 )
-                val exif = exifMetadataReader.readFromFile(fileRef, fallbackTimestampMs = fallbackTimestampMs)
-
-                records.add(
-                    RawMediaRecord(
-                        file = fileRef,
-                        isVideo = false,
-                        durationMs = 0L,
-                        takenAt = exif.takenAt,
-                        gps = exif.gps,
-                    ),
-                )
+                records.add(probeImageRecord(fileRef, fallbackTimestampMs = fallbackTimestampMs))
             }
         }
         return records
@@ -205,9 +212,14 @@ class MediaStoreScanner(
                 } else {
                     0L
                 }
+                val dateModifiedSec = if (modifiedIdx >= 0 && !c.isNull(modifiedIdx)) {
+                    c.getLong(modifiedIdx).coerceAtLeast(0L)
+                } else {
+                    0L
+                }
                 val fallbackTimestampMs = resolveFallbackTimestampMs(
                     dateTakenMs = if (takenIdx >= 0 && !c.isNull(takenIdx)) c.getLong(takenIdx) else 0L,
-                    dateModifiedSec = if (modifiedIdx >= 0 && !c.isNull(modifiedIdx)) c.getLong(modifiedIdx) else 0L,
+                    dateModifiedSec = dateModifiedSec,
                     dateAddedSec = if (addedIdx >= 0 && !c.isNull(addedIdx)) c.getLong(addedIdx) else 0L,
                 )
 
@@ -219,8 +231,38 @@ class MediaStoreScanner(
                     relativeFolder = normalizedFolder,
                     uriString = contentUri.toString(),
                     openInputStream = { openOriginalOrFallback(resolver, contentUri) },
+                    dateModifiedSeconds = dateModifiedSec,
                 )
-                val takenAt = exifMetadataReader.formatTakenAtFromEpochMs(fallbackTimestampMs)
+                val cached = probeCache.get(
+                    uriString = fileRef.uriString,
+                    sizeBytes = fileRef.sizeBytes,
+                    dateModifiedSeconds = fileRef.dateModifiedSeconds,
+                )
+                val takenAt: String
+                val gps: GpsCoordinates?
+                if (cached != null && cached.metadataProbed && cached.takenAt != null) {
+                    takenAt = cached.takenAt
+                    gps = cached.gps
+                } else {
+                    takenAt = exifMetadataReader.formatTakenAtFromEpochMs(fallbackTimestampMs)
+                    gps = videoMetadataReader.readGps(context, contentUri)
+                    probeCache.update(
+                        uriString = fileRef.uriString,
+                        sizeBytes = fileRef.sizeBytes,
+                        dateModifiedSeconds = fileRef.dateModifiedSeconds,
+                    ) { existing ->
+                        val base = existing ?: MediaProbeCacheEntry(
+                            sizeBytes = fileRef.sizeBytes,
+                            dateModifiedSeconds = fileRef.dateModifiedSeconds,
+                        )
+                        base.copy(
+                            isMotionPhoto = false,
+                            takenAt = takenAt,
+                            gps = gps,
+                            metadataProbed = true,
+                        )
+                    }
+                }
 
                 records.add(
                     RawMediaRecord(
@@ -228,7 +270,8 @@ class MediaStoreScanner(
                         isVideo = true,
                         durationMs = durationMs,
                         takenAt = takenAt,
-                        gps = null,
+                        gps = gps,
+                        isMotionPhoto = false,
                     ),
                 )
             }
@@ -263,6 +306,16 @@ class MediaStoreScanner(
         }
     }
 
+    internal fun probeImageRecord(
+        fileRef: MediaFileRef,
+        fallbackTimestampMs: Long?,
+    ): RawMediaRecord = probeImageRecord(
+        fileRef = fileRef,
+        fallbackTimestampMs = fallbackTimestampMs,
+        exifMetadataReader = exifMetadataReader,
+        probeCache = probeCache,
+    )
+
     private fun resolveFallbackTimestampMs(
         dateTakenMs: Long,
         dateModifiedSec: Long,
@@ -276,7 +329,202 @@ class MediaStoreScanner(
         }
     }
 
+    internal class SinglePassProbeInputStream(
+        private val delegate: InputStream,
+        private val probe: MotionPhotoParser.StreamProbe,
+    ) : InputStream() {
+        private var skipBuffer: ByteArray? = null
+        private var readFailed: Boolean = false
+        private var reachedEof: Boolean = false
+
+        val hasFailed: Boolean get() = readFailed
+        val isEofReached: Boolean get() = reachedEof
+
+        override fun read(): Int {
+            if (reachedEof) return -1
+            return try {
+                val value = delegate.read()
+                if (value == -1) {
+                    reachedEof = true
+                } else {
+                    probe.update(value)
+                }
+                value
+            } catch (e: IOException) {
+                readFailed = true
+                throw e
+            } catch (e: RuntimeException) {
+                readFailed = true
+                throw e
+            }
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            if (off < 0 || len < 0 || len > b.size - off) {
+                throw IndexOutOfBoundsException()
+            }
+            if (len == 0) return 0
+            if (reachedEof) return -1
+            return try {
+                val count = delegate.read(b, off, len)
+                if (count == -1) {
+                    reachedEof = true
+                } else if (count > 0) {
+                    probe.update(b, off, count)
+                }
+                count
+            } catch (e: IOException) {
+                readFailed = true
+                throw e
+            } catch (e: RuntimeException) {
+                readFailed = true
+                throw e
+            }
+        }
+
+        override fun skip(n: Long): Long {
+            if (n <= 0L || reachedEof) return 0L
+            var remaining = n
+            var skipped = 0L
+            val buffer = skipBuffer ?: ByteArray(SKIP_BUFFER_SIZE).also { skipBuffer = it }
+            while (remaining > 0L) {
+                val toRead = minOf(remaining, buffer.size.toLong()).toInt()
+                val count = read(buffer, 0, toRead)
+                if (count <= 0) {
+                    break
+                }
+                skipped += count
+                remaining -= count
+            }
+            return skipped
+        }
+
+        override fun markSupported(): Boolean = false
+
+        override fun mark(readlimit: Int) = Unit
+
+        override fun reset() {
+            throw IOException("mark/reset not supported")
+        }
+
+        override fun available(): Int = delegate.available()
+
+        fun drainToEof() {
+            if (readFailed) {
+                throw IOException("Stream read failed before EOF")
+            }
+            if (reachedEof) return
+            val buffer = ByteArray(DRAIN_BUFFER_SIZE)
+            while (!reachedEof) {
+                val count = read(buffer, 0, buffer.size)
+                if (count < 0) {
+                    break
+                }
+                if (count == 0 && read() < 0) {
+                    break
+                }
+            }
+        }
+
+        override fun close() {
+            delegate.close()
+        }
+
+        companion object {
+            private const val SKIP_BUFFER_SIZE = 8 * 1024
+            private const val DRAIN_BUFFER_SIZE = 64 * 1024
+        }
+    }
+
+    internal class NonClosingInputStream(
+        private val delegate: InputStream,
+    ) : InputStream() {
+        override fun read(): Int = delegate.read()
+        override fun read(b: ByteArray, off: Int, len: Int): Int = delegate.read(b, off, len)
+        override fun skip(n: Long): Long = delegate.skip(n)
+        override fun available(): Int = delegate.available()
+        override fun markSupported(): Boolean = delegate.markSupported()
+        override fun mark(readlimit: Int) = delegate.mark(readlimit)
+        override fun reset() = delegate.reset()
+        override fun close() = Unit
+    }
+
     companion object {
+        internal fun probeImageRecord(
+            fileRef: MediaFileRef,
+            fallbackTimestampMs: Long?,
+            exifMetadataReader: ExifMetadataReader,
+            probeCache: MediaProbeCache,
+        ): RawMediaRecord {
+            val cached = probeCache.get(
+                uriString = fileRef.uriString,
+                sizeBytes = fileRef.sizeBytes,
+                dateModifiedSeconds = fileRef.dateModifiedSeconds,
+            )
+            if (cached != null && cached.metadataProbed && cached.takenAt != null) {
+                return RawMediaRecord(
+                    file = fileRef,
+                    isVideo = false,
+                    durationMs = 0L,
+                    takenAt = cached.takenAt,
+                    gps = cached.gps,
+                    isMotionPhoto = cached.isMotionPhoto,
+                )
+            }
+
+            val isJpeg = MediaPairingEngine.isJpegFile(fileRef.filename, fileRef.mimeType)
+            val probe = MotionPhotoParser.StreamProbe(detectMotionPhoto = isJpeg)
+            return try {
+                val exif = SinglePassProbeInputStream(fileRef.openInputStream(), probe).use { probeStream ->
+                    val readExif = BufferedInputStream(NonClosingInputStream(probeStream)).use { buffered ->
+                        exifMetadataReader.read(buffered, fallbackTimestampMs = fallbackTimestampMs)
+                    }
+                    probeStream.drainToEof()
+                    if (probeStream.hasFailed || !probeStream.isEofReached) {
+                        throw IOException("Incomplete probe stream read for ${fileRef.uriString}")
+                    }
+                    readExif
+                }
+                val probeResult = probe.finish()
+                val isMotionPhoto = if (isJpeg) probeResult.isMotionPhoto else false
+                val sha256 = probeResult.originalSha256?.takeIf { it.isNotEmpty() }
+                probeCache.update(
+                    uriString = fileRef.uriString,
+                    sizeBytes = fileRef.sizeBytes,
+                    dateModifiedSeconds = fileRef.dateModifiedSeconds,
+                ) { existing ->
+                    val base = existing ?: MediaProbeCacheEntry(
+                        sizeBytes = fileRef.sizeBytes,
+                        dateModifiedSeconds = fileRef.dateModifiedSeconds,
+                    )
+                    base.copy(
+                        sha256 = sha256 ?: base.sha256,
+                        isMotionPhoto = isMotionPhoto,
+                        takenAt = exif.takenAt,
+                        gps = exif.gps,
+                        metadataProbed = true,
+                    )
+                }
+                RawMediaRecord(
+                    file = fileRef,
+                    isVideo = false,
+                    durationMs = 0L,
+                    takenAt = exif.takenAt,
+                    gps = exif.gps,
+                    isMotionPhoto = isMotionPhoto,
+                )
+            } catch (_: Exception) {
+                RawMediaRecord(
+                    file = fileRef,
+                    isVideo = false,
+                    durationMs = 0L,
+                    takenAt = exifMetadataReader.formatTakenAtFromEpochMs(fallbackTimestampMs),
+                    gps = null,
+                    isMotionPhoto = null,
+                )
+            }
+        }
+
         internal fun openOriginalOrFallback(
             resolver: ContentResolver,
             contentUri: Uri,

@@ -1,7 +1,9 @@
 package com.photosend.android.model
 
+import com.photosend.android.protocol.GpsCoordinates
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.serialization.Serializable
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Secure per-target bearer token store (Android Keystore AES-GCM in production, in-memory in tests).
@@ -105,6 +107,81 @@ interface MotionPhotoProcessor {
  */
 interface EndpointResolver {
     suspend fun resolveReachableBaseUrl(target: Target): String
+}
+
+/**
+ * Cached media fingerprint and probe metadata keyed by content URI and invalidated by
+ * ([sizeBytes], [dateModifiedSeconds]).
+ */
+@Serializable
+data class MediaProbeCacheEntry(
+    val sizeBytes: Long,
+    val dateModifiedSeconds: Long,
+    val sha256: String? = null,
+    val isMotionPhoto: Boolean? = null,
+    val takenAt: String? = null,
+    val gps: GpsCoordinates? = null,
+    val metadataProbed: Boolean = false,
+)
+
+/**
+ * Persistent or in-memory cache of media hashes and probed metadata.
+ * Callers must pass current ([sizeBytes], [dateModifiedSeconds]) so stale entries are ignored.
+ */
+interface MediaProbeCache {
+    fun get(
+        uriString: String,
+        sizeBytes: Long,
+        dateModifiedSeconds: Long,
+    ): MediaProbeCacheEntry?
+
+    fun update(
+        uriString: String,
+        sizeBytes: Long,
+        dateModifiedSeconds: Long,
+        transform: (MediaProbeCacheEntry?) -> MediaProbeCacheEntry,
+    ): MediaProbeCacheEntry
+}
+
+/**
+ * Thread-safe in-memory [MediaProbeCache] implementation for tests and ephemeral use.
+ */
+class InMemoryMediaProbeCache : MediaProbeCache {
+    private val entries = ConcurrentHashMap<String, MediaProbeCacheEntry>()
+
+    override fun get(
+        uriString: String,
+        sizeBytes: Long,
+        dateModifiedSeconds: Long,
+    ): MediaProbeCacheEntry? {
+        val entry = entries[uriString] ?: return null
+        return if (entry.sizeBytes == sizeBytes && entry.dateModifiedSeconds == dateModifiedSeconds) {
+            entry
+        } else {
+            null
+        }
+    }
+
+    override fun update(
+        uriString: String,
+        sizeBytes: Long,
+        dateModifiedSeconds: Long,
+        transform: (MediaProbeCacheEntry?) -> MediaProbeCacheEntry,
+    ): MediaProbeCacheEntry {
+        var result: MediaProbeCacheEntry? = null
+        entries.compute(uriString) { _, existing ->
+            val current = existing?.takeIf {
+                it.sizeBytes == sizeBytes && it.dateModifiedSeconds == dateModifiedSeconds
+            }
+            val next = transform(current).copy(
+                sizeBytes = sizeBytes,
+                dateModifiedSeconds = dateModifiedSeconds,
+            )
+            result = next
+            next
+        }
+        return result!!
+    }
 }
 
 /**

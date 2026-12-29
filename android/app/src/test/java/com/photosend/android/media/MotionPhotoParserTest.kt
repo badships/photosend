@@ -12,6 +12,7 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicInteger
 
 class MotionPhotoParserTest {
 
@@ -36,8 +37,13 @@ class MotionPhotoParserTest {
         val full = jpeg + mp4
         val expectedHash = sha256Hex(full)
 
-        val result = parser.inspectAndMaybeStrip(fileRefOf("MVIMG_001.jpg", full), stripVideo = false)
+        val openCount = AtomicInteger(0)
+        val result = parser.inspectAndMaybeStrip(
+            fileRefOf("MVIMG_001.jpg", full, openCount = openCount),
+            stripVideo = false,
+        )
 
+        assertEquals(1, openCount.get())
         assertTrue(result.isMotionPhoto)
         assertNull(result.strippedBytes)
         assertEquals(expectedHash, result.originalSha256)
@@ -132,7 +138,12 @@ class MotionPhotoParserTest {
         val full = jpeg + mp4
         val origHash = sha256Hex(full)
 
-        val inspectOnly = parser.inspectAndMaybeStrip(fileRefOf("PXL_001.jpg", full), stripVideo = false)
+        val openCount = AtomicInteger(0)
+        val inspectOnly = parser.inspectAndMaybeStrip(
+            fileRefOf("PXL_001.jpg", full, openCount = openCount),
+            stripVideo = false,
+        )
+        assertEquals(1, openCount.get())
         assertTrue(inspectOnly.isMotionPhoto)
         assertNull(inspectOnly.strippedBytes)
         assertEquals(origHash, inspectOnly.originalSha256)
@@ -247,6 +258,161 @@ class MotionPhotoParserTest {
         assertNull(result.strippedBytes)
         assertEquals(expectedHash, result.originalSha256)
         assertEquals(expectedHash, result.payloadSha256)
+    }
+
+    @Test
+    fun staticJpeg_preserve_opensStreamExactlyOnce() {
+        val jpeg = buildSyntheticJpeg(
+            exifPayload = buildExifPayloadWithFakeThumbnailEoi(),
+            xmpXml = null,
+        )
+        val expectedHash = sha256Hex(jpeg)
+        val openCount = AtomicInteger(0)
+
+        val result = parser.inspectAndMaybeStrip(
+            fileRefOf("IMG_STATIC_SINGLE.jpg", jpeg, openCount = openCount),
+            stripVideo = false,
+        )
+
+        assertEquals(1, openCount.get())
+        assertFalse(result.isMotionPhoto)
+        assertNull(result.strippedBytes)
+        assertNull(result.videoOffset)
+        assertEquals(expectedHash, result.originalSha256)
+        assertEquals(expectedHash, result.payloadSha256)
+    }
+
+    @Test
+    fun motionPhoto_withPaddingAndThumbnailFakeEoi_preserve_opensStreamExactlyOnce() {
+        val padding = byteArrayOf(0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07)
+        val mp4 = buildFakeMp4Bytes(payloadSize = 80)
+        val xmp = buildMicroVideoXmp(mp4.size)
+        val jpeg = buildSyntheticJpeg(
+            exifPayload = buildExifPayloadWithFakeThumbnailEoi(),
+            xmpXml = xmp,
+        )
+        val full = jpeg + padding + mp4
+        val openCount = AtomicInteger(0)
+
+        val result = parser.inspectAndMaybeStrip(
+            fileRefOf("MVIMG_PAD.jpg", full, openCount = openCount),
+            stripVideo = false,
+        )
+
+        assertEquals(1, openCount.get())
+        assertTrue(result.isMotionPhoto)
+        assertNull(result.strippedBytes)
+        assertEquals((jpeg.size + padding.size).toLong(), result.videoOffset)
+        assertEquals(sha256Hex(full), result.originalSha256)
+        assertEquals(sha256Hex(full), result.payloadSha256)
+    }
+
+    @Test
+    fun progressiveJpegMotionPhoto_preserve_skipsIntermediateSegmentsAndOpensOnce() {
+        val mp4 = buildFakeMp4Bytes(payloadSize = 72)
+        val xmp = buildMicroVideoXmp(mp4.size)
+        val jpeg = buildSyntheticProgressiveJpeg(
+            exifPayload = buildExifPayloadWithFakeThumbnailEoi(),
+            xmpXml = xmp,
+        )
+        val full = jpeg + mp4
+        val openCount = AtomicInteger(0)
+
+        val result = parser.inspectAndMaybeStrip(
+            fileRefOf("MVIMG_PROG.jpg", full, openCount = openCount),
+            stripVideo = false,
+        )
+
+        assertEquals(1, openCount.get())
+        assertTrue(result.isMotionPhoto)
+        assertNull(result.strippedBytes)
+        assertEquals(jpeg.size.toLong(), result.videoOffset)
+        assertEquals(sha256Hex(full), result.originalSha256)
+        assertEquals(sha256Hex(full), result.payloadSha256)
+    }
+
+    @Test
+    fun xmpClaimPointingBeforeMainEoi_returnsNotMotionPhotoInSinglePass() {
+        val mp4 = buildFakeMp4Bytes(payloadSize = 64)
+        val xmp = buildMicroVideoXmp(mp4.size + 16)
+        val jpeg = buildSyntheticJpeg(xmpXml = xmp)
+        val full = jpeg + mp4
+        val openCount = AtomicInteger(0)
+
+        val result = parser.inspectAndMaybeStrip(
+            fileRefOf("BAD_OFFSET.jpg", full, openCount = openCount),
+            stripVideo = false,
+        )
+
+        assertEquals(1, openCount.get())
+        assertFalse(result.isMotionPhoto)
+        assertNull(result.videoOffset)
+        assertEquals(sha256Hex(full), result.originalSha256)
+        assertEquals(sha256Hex(full), result.payloadSha256)
+    }
+
+    @Test
+    fun xmpClaimWithOversizedFtypBoxSize_returnsNotMotionPhoto() {
+        val badMp4 = buildFakeMp4Bytes(payloadSize = 64)
+        badMp4[0] = 0x00
+        badMp4[1] = 0x00
+        badMp4[2] = 0x01
+        badMp4[3] = 0x00 // 256 bytes > remaining 64 bytes
+        val xmp = buildMicroVideoXmp(badMp4.size)
+        val full = buildSyntheticJpeg(xmpXml = xmp) + badMp4
+        val openCount = AtomicInteger(0)
+
+        val result = parser.inspectAndMaybeStrip(
+            fileRefOf("BAD_FTYP_SIZE.jpg", full, openCount = openCount),
+            stripVideo = false,
+        )
+
+        assertEquals(1, openCount.get())
+        assertFalse(result.isMotionPhoto)
+        assertNull(result.videoOffset)
+        assertEquals(sha256Hex(full), result.originalSha256)
+    }
+
+    @Test
+    fun streamProbe_singleByteAndSmallChunkUpdates_matchBulkResult() {
+        val padding = byteArrayOf(0x00, 0x11, 0x22, 0x33)
+        val mp4 = buildFakeMp4Bytes(payloadSize = 96)
+        val jpeg = buildSyntheticProgressiveJpeg(
+            exifPayload = buildExifPayloadWithFakeThumbnailEoi(),
+            xmpXml = buildMicroVideoXmp(mp4.size),
+        )
+        val full = jpeg + padding + mp4
+        val expectedHash = sha256Hex(full)
+
+        val singleByteProbe = MotionPhotoParser.StreamProbe(detectMotionPhoto = true)
+        for (b in full) {
+            singleByteProbe.update(b.toInt() and 0xFF)
+        }
+        val singleByteResult = singleByteProbe.finish()
+        assertTrue(singleByteResult.isMotionPhoto)
+        assertEquals((jpeg.size + padding.size).toLong(), singleByteResult.videoOffset)
+        assertEquals(expectedHash, singleByteResult.originalSha256)
+        assertEquals(expectedHash, singleByteResult.payloadSha256)
+        // finish() must be idempotent.
+        assertEquals(singleByteResult, singleByteProbe.finish())
+
+        val chunkProbe = MotionPhotoParser.StreamProbe(detectMotionPhoto = true)
+        var offset = 0
+        while (offset < full.size) {
+            val len = minOf(3, full.size - offset)
+            chunkProbe.update(full, offset, len)
+            offset += len
+        }
+        val chunkResult = chunkProbe.finish()
+        assertEquals(singleByteResult, chunkResult)
+
+        val hashOnlyProbe = MotionPhotoParser.StreamProbe(detectMotionPhoto = false)
+        hashOnlyProbe.update(full, 0, full.size)
+        val hashOnlyResult = hashOnlyProbe.finish()
+        assertFalse(hashOnlyResult.isMotionPhoto)
+        assertNull(hashOnlyResult.videoOffset)
+        assertEquals(expectedHash, hashOnlyResult.originalSha256)
+        assertEquals(expectedHash, hashOnlyResult.payloadSha256)
     }
 
     @Test
@@ -376,10 +542,59 @@ class MotionPhotoParserTest {
             out.write(payload)
         }
 
+        private fun buildMicroVideoXmp(offset: Int): String {
+            return """
+                <x:xmpmeta xmlns:x="adobe:ns:meta/">
+                  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+                    <rdf:Description rdf:about=""
+                      xmlns:GCamera="http://ns.google.com/photos/1.0/camera/"
+                      GCamera:MicroVideo="1"
+                      GCamera:MicroVideoVersion="1"
+                      GCamera:MicroVideoOffset="$offset"/>
+                  </rdf:RDF>
+                </x:xmpmeta>
+            """.trimIndent()
+        }
+
+        internal fun buildSyntheticProgressiveJpeg(
+            exifPayload: ByteArray = buildExifPayloadWithFakeThumbnailEoi(),
+            xmpXml: String? = null,
+        ): ByteArray {
+            val out = ByteArrayOutputStream()
+            out.write(0xFF)
+            out.write(0xD8)
+
+            writeSegment(out, 0xE1, exifPayload)
+            if (xmpXml != null) {
+                val xmpPayload = MotionPhotoParser.XMP_HEADER_BYTES +
+                    xmpXml.toByteArray(StandardCharsets.UTF_8)
+                writeSegment(out, 0xE1, xmpPayload)
+            }
+
+            // SOF2 (Progressive DCT)
+            writeSegment(out, 0xC2, byteArrayOf(0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00))
+
+            // First scan
+            writeSegment(out, 0xDA, byteArrayOf(0x01, 0x01, 0x00, 0x00, 0x00, 0x00))
+            out.write(byteArrayOf(0x11, 0x22, 0xFF.toByte(), 0x00, 0xFF.toByte(), 0xD1.toByte(), 0x33))
+
+            // Intermediate DHT segment containing fake FF D9 bytes that must be skipped.
+            writeSegment(out, 0xC4, byteArrayOf(0x00, 0x01, 0xFF.toByte(), 0xD9.toByte(), 0x02, 0x03))
+
+            // Second scan
+            writeSegment(out, 0xDA, byteArrayOf(0x01, 0x01, 0x00, 0x01, 0x3F, 0x00))
+            out.write(byteArrayOf(0x44, 0x55, 0x66, 0xFF.toByte(), 0xFF.toByte(), 0x00, 0x77))
+
+            // Real main-image EOI preceded by fill FF byte.
+            out.write(byteArrayOf(0xFF.toByte(), 0xFF.toByte(), 0xD9.toByte()))
+            return out.toByteArray()
+        }
+
         private fun fileRefOf(
             filename: String,
             bytes: ByteArray,
             mimeType: String = "image/jpeg",
+            openCount: AtomicInteger? = null,
         ): MediaFileRef {
             return MediaFileRef(
                 filename = filename,
@@ -387,7 +602,10 @@ class MotionPhotoParserTest {
                 sizeBytes = bytes.size.toLong(),
                 relativeFolder = "DCIM/Camera",
                 uriString = "content://test/$filename",
-                openInputStream = { ByteArrayInputStream(bytes) },
+                openInputStream = {
+                    openCount?.incrementAndGet()
+                    ByteArrayInputStream(bytes)
+                },
             )
         }
 

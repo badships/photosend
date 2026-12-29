@@ -27,67 +27,13 @@ class MotionPhotoParser : MotionPhotoProcessor {
         file: MediaFileRef,
         stripVideo: Boolean,
     ): MotionPhotoResult {
-        val pass1 = try {
-            file.openInputStream().use { scanHeaderAndHash(it) }
-        } catch (_: Exception) {
-            return MotionPhotoResult(isMotionPhoto = false)
+        val inspection = runSinglePassProbe(file) ?: return MotionPhotoResult(isMotionPhoto = false)
+        if (!stripVideo || !inspection.isMotionPhoto) {
+            return inspection
         }
 
-        val origHash = pass1.originalSha256
-        if (!pass1.isJpeg || pass1.xmpSegments.isEmpty()) {
-            return MotionPhotoResult(
-                isMotionPhoto = false,
-                strippedBytes = null,
-                originalSha256 = origHash,
-                payloadSha256 = origHash,
-                videoOffset = null,
-            )
-        }
-
-        val candidateOffsets = collectCandidateVideoOffsets(pass1.xmpSegments, pass1.totalLength)
-        if (candidateOffsets.isEmpty()) {
-            return MotionPhotoResult(
-                isMotionPhoto = false,
-                strippedBytes = null,
-                originalSha256 = origHash,
-                payloadSha256 = origHash,
-                videoOffset = null,
-            )
-        }
-
-        val videoStart = findValidMp4VideoStart(file, candidateOffsets, pass1.totalLength)
-            ?: return MotionPhotoResult(
-                isMotionPhoto = false,
-                strippedBytes = null,
-                originalSha256 = origHash,
-                payloadSha256 = origHash,
-                videoOffset = null,
-            )
-
-        if (!stripVideo) {
-            val hasValidEoi = try {
-                file.openInputStream().use { hasMainImageEoiBeforeOrAt(it, videoStart) }
-            } catch (_: Exception) {
-                false
-            }
-            if (!hasValidEoi) {
-                return MotionPhotoResult(
-                    isMotionPhoto = false,
-                    strippedBytes = null,
-                    originalSha256 = origHash,
-                    payloadSha256 = origHash,
-                    videoOffset = null,
-                )
-            }
-            return MotionPhotoResult(
-                isMotionPhoto = true,
-                strippedBytes = null,
-                originalSha256 = origHash,
-                payloadSha256 = origHash,
-                videoOffset = videoStart,
-            )
-        }
-
+        val videoStart = inspection.videoOffset ?: return inspection
+        val origHash = inspection.originalSha256
         if (videoStart > MAX_STRIP_BUFFER_BYTES) {
             return MotionPhotoResult(
                 isMotionPhoto = false,
@@ -131,328 +77,417 @@ class MotionPhotoParser : MotionPhotoProcessor {
         )
     }
 
-    private data class XmpSegment(
-        val xmpXml: String,
-    )
-
-    private data class Pass1Result(
-        val isJpeg: Boolean,
-        val totalLength: Long,
-        val originalSha256: String,
-        val xmpSegments: List<XmpSegment>,
-    )
-
-    private fun scanHeaderAndHash(stream: InputStream): Pass1Result {
-        val digest = MessageDigest.getInstance("SHA-256")
-        val counting = HashingInputStream(stream, digest)
-        val xmpSegments = mutableListOf<XmpSegment>()
-
-        val b0 = counting.readByte()
-        val b1 = counting.readByte()
-        val isJpeg = (b0 == 0xFF && b1 == 0xD8)
-
-        if (isJpeg) {
-            parsePreSosXmpSegments(counting, xmpSegments)
+    private fun runSinglePassProbe(file: MediaFileRef): MotionPhotoResult? {
+        return try {
+            val probe = StreamProbe(detectMotionPhoto = true)
+            val buffer = ByteArray(STREAM_BUFFER_BYTES)
+            file.openInputStream().use { stream ->
+                while (true) {
+                    val n = stream.read(buffer)
+                    if (n <= 0) break
+                    probe.update(buffer, 0, n)
+                }
+            }
+            probe.finish()
+        } catch (_: Exception) {
+            null
         }
-
-        counting.drainRemaining()
-        return Pass1Result(
-            isJpeg = isJpeg,
-            totalLength = counting.bytesRead,
-            originalSha256 = digest.digest().toLowerHex(),
-            xmpSegments = xmpSegments,
-        )
     }
 
-    private fun parsePreSosXmpSegments(
-        input: HashingInputStream,
-        outXmp: MutableList<XmpSegment>,
+    /**
+     * Incremental O(1)-memory forward state machine that computes the full-stream SHA-256 and
+     * (when [detectMotionPhoto] is enabled) detects single-file Android Motion Photos in one pass:
+     * - Parses pre-SOS APP1 XMP segments for candidate `Item:Length` / `MicroVideoOffset` values.
+     * - Scans post-SOS entropy-coded data (skipping pre-SOS APPn/EXIF thumbnails and handling
+     *   Progressive JPEG intermediate segments) to locate the true main-image `FF D9` EOI end.
+     * - Records candidate post-EOI MP4 `ftyp` boxes in a bounded sliding window.
+     * - Validates `videoStart = totalLength - tailLength >= mainImageEoiEnd` and box size at EOF.
+     */
+    internal class StreamProbe(
+        private val detectMotionPhoto: Boolean = true,
     ) {
-        while (true) {
-            var b = input.readByte()
-            if (b < 0) return
-            while (b != 0xFF) {
-                b = input.readByte()
-                if (b < 0) return
-            }
-            var marker = input.readByte()
-            while (marker == 0xFF) {
-                marker = input.readByte()
-            }
-            if (marker < 0 || marker == 0x00 || marker == 0xD9) {
+        private val digest = MessageDigest.getInstance("SHA-256")
+        private val singleByte = ByteArray(1)
+
+        private var totalLength = 0L
+        private var state = if (detectMotionPhoto) ProbeState.SOI_BYTE_0 else ProbeState.HASH_ONLY
+
+        private var currentMarker = 0
+        private var pendingLenHi = 0
+        private var segmentRemaining = 0
+        private var isSosHeader = false
+
+        private var app1PrefixPos = 0
+        private var xmpBuffer: ByteArray? = null
+        private var xmpLength = 0
+        private val candidateTailLengths = LinkedHashSet<Long>()
+
+        private var mainImageEoiEnd: Long? = null
+
+        private var postEoiWindow = 0L
+        private var postEoiBytesSeen = 0L
+        private var ftypOffsets: LongArray? = null
+        private var ftypSizes: LongArray? = null
+        private var ftypCandidateCount = 0
+
+        private var finishedResult: MotionPhotoResult? = null
+
+        fun update(byte: Int) {
+            if (byte < 0) return
+            singleByte[0] = byte.toByte()
+            update(singleByte, 0, 1)
+        }
+
+        fun update(buffer: ByteArray, offset: Int, length: Int) {
+            if (length <= 0) return
+            digest.update(buffer, offset, length)
+            val startTotal = totalLength
+            totalLength = startTotal + length
+            if (state == ProbeState.HASH_ONLY) {
                 return
             }
-            if (marker == 0xD8 || marker == 0x01 || marker in 0xD0..0xD7) {
-                continue
-            }
-            // Start Of Scan marks the start of entropy-coded image data; stop header scan.
-            if (marker == 0xDA) {
-                return
-            }
-            val lenHi = input.readByte()
-            val lenLo = input.readByte()
-            if (lenHi < 0 || lenLo < 0) return
-            val segmentLength = (lenHi shl 8) or lenLo
-            if (segmentLength < 2) return
-            val payloadLength = segmentLength - 2
 
-            if (marker == 0xE1 && payloadLength >= XMP_HEADER_BYTES.size) {
-                val payload = input.readNBytesCompat(payloadLength) ?: return
-                if (startsWithBytes(payload, XMP_HEADER_BYTES)) {
-                    val xml = String(
-                        payload,
-                        XMP_HEADER_BYTES.size,
-                        payload.size - XMP_HEADER_BYTES.size,
-                        StandardCharsets.UTF_8,
-                    )
-                    outXmp.add(XmpSegment(xml))
-                }
-            } else {
-                if (!input.skipExactly(payloadLength.toLong())) return
-            }
-        }
-    }
+            val end = offset + length
+            var i = offset
+            while (i < end) {
+                when (state) {
+                    ProbeState.HASH_ONLY -> return
 
-    private fun collectCandidateVideoOffsets(
-        xmpSegments: List<XmpSegment>,
-        totalLength: Long,
-    ): List<Long> {
-        val offsets = LinkedHashSet<Long>()
-        for (segment in xmpSegments) {
-            val xml = segment.xmpXml
-            parseMotionPhotoContainerLength(xml)?.let { length ->
-                val start = totalLength - length
-                if (isPlausibleVideoStart(start, totalLength)) {
-                    offsets.add(start)
-                }
-            }
-            parseMicroVideoOffset(xml)?.let { offset ->
-                val start = totalLength - offset
-                if (isPlausibleVideoStart(start, totalLength)) {
-                    offsets.add(start)
-                }
-            }
-        }
-        return offsets.toList()
-    }
+                    ProbeState.SOI_BYTE_0 -> {
+                        val b = buffer[i++].toInt() and 0xFF
+                        state = if (b == 0xFF) ProbeState.SOI_BYTE_1 else ProbeState.HASH_ONLY
+                    }
 
-    private fun isPlausibleVideoStart(videoStart: Long, totalLength: Long): Boolean {
-        return videoStart > MIN_JPEG_SIZE_BYTES && videoStart + MIN_FTYP_BOX_BYTES <= totalLength
-    }
+                    ProbeState.SOI_BYTE_1 -> {
+                        val b = buffer[i++].toInt() and 0xFF
+                        state = if (b == 0xD8) ProbeState.PRE_SOS_SEEK_FF else ProbeState.HASH_ONLY
+                    }
 
-    private fun findValidMp4VideoStart(
-        file: MediaFileRef,
-        candidateOffsets: List<Long>,
-        totalLength: Long,
-    ): Long? {
-        for (videoStart in candidateOffsets) {
-            val valid = try {
-                file.openInputStream().use { stream ->
-                    if (!skipFully(stream, videoStart)) {
-                        false
-                    } else {
-                        val header = readExact(stream, 12) ?: return@use false
-                        isValidMp4FtypBox(header, totalLength - videoStart)
+                    ProbeState.PRE_SOS_SEEK_FF -> {
+                        while (i < end && (buffer[i].toInt() and 0xFF) != 0xFF) {
+                            i++
+                        }
+                        if (i < end) {
+                            i++
+                            state = ProbeState.PRE_SOS_MARKER
+                        }
+                    }
+
+                    ProbeState.PRE_SOS_MARKER -> {
+                        val b = buffer[i++].toInt() and 0xFF
+                        when {
+                            b == 0xFF -> Unit
+                            b == 0x00 || b == 0xD9 -> state = ProbeState.HASH_ONLY
+                            b == 0xD8 || b == 0x01 || b in 0xD0..0xD7 -> {
+                                state = ProbeState.PRE_SOS_SEEK_FF
+                            }
+                            else -> {
+                                currentMarker = b
+                                state = ProbeState.PRE_SOS_LEN_HI
+                            }
+                        }
+                    }
+
+                    ProbeState.PRE_SOS_LEN_HI -> {
+                        pendingLenHi = buffer[i++].toInt() and 0xFF
+                        state = ProbeState.PRE_SOS_LEN_LO
+                    }
+
+                    ProbeState.PRE_SOS_LEN_LO -> {
+                        val lenLo = buffer[i++].toInt() and 0xFF
+                        val segLen = (pendingLenHi shl 8) or lenLo
+                        if (segLen < 2) {
+                            state = ProbeState.HASH_ONLY
+                        } else {
+                            segmentRemaining = segLen - 2
+                            if (currentMarker == 0xDA) {
+                                isSosHeader = true
+                                state = if (segmentRemaining == 0) {
+                                    isSosHeader = false
+                                    if (candidateTailLengths.isEmpty()) {
+                                        ProbeState.HASH_ONLY
+                                    } else {
+                                        ProbeState.IN_SCAN_DATA
+                                    }
+                                } else {
+                                    ProbeState.SKIP_PRE_SOS_SEGMENT
+                                }
+                            } else if (currentMarker == 0xE1 &&
+                                segmentRemaining >= XMP_HEADER_BYTES.size
+                            ) {
+                                isSosHeader = false
+                                app1PrefixPos = 0
+                                xmpLength = 0
+                                state = ProbeState.APP1_CHECK_XMP_HEADER
+                            } else {
+                                isSosHeader = false
+                                state = if (segmentRemaining == 0) {
+                                    ProbeState.PRE_SOS_SEEK_FF
+                                } else {
+                                    ProbeState.SKIP_PRE_SOS_SEGMENT
+                                }
+                            }
+                        }
+                    }
+
+                    ProbeState.SKIP_PRE_SOS_SEGMENT -> {
+                        val step = minOf(segmentRemaining, end - i)
+                        segmentRemaining -= step
+                        i += step
+                        if (segmentRemaining == 0) {
+                            state = if (isSosHeader) {
+                                isSosHeader = false
+                                if (candidateTailLengths.isEmpty()) {
+                                    ProbeState.HASH_ONLY
+                                } else {
+                                    ProbeState.IN_SCAN_DATA
+                                }
+                            } else {
+                                ProbeState.PRE_SOS_SEEK_FF
+                            }
+                        }
+                    }
+
+                    ProbeState.APP1_CHECK_XMP_HEADER -> {
+                        val b = buffer[i++].toInt() and 0xFF
+                        segmentRemaining--
+                        val expected = XMP_HEADER_BYTES[app1PrefixPos].toInt() and 0xFF
+                        if (b != expected) {
+                            state = if (segmentRemaining == 0) {
+                                ProbeState.PRE_SOS_SEEK_FF
+                            } else {
+                                ProbeState.SKIP_PRE_SOS_SEGMENT
+                            }
+                        } else {
+                            app1PrefixPos++
+                            if (app1PrefixPos == XMP_HEADER_BYTES.size) {
+                                if (segmentRemaining == 0) {
+                                    state = ProbeState.PRE_SOS_SEEK_FF
+                                } else {
+                                    if (xmpBuffer == null) {
+                                        xmpBuffer = ByteArray(MAX_JPEG_SEGMENT_LENGTH)
+                                    }
+                                    xmpLength = 0
+                                    state = ProbeState.APP1_READ_XMP_BODY
+                                }
+                            }
+                        }
+                    }
+
+                    ProbeState.APP1_READ_XMP_BODY -> {
+                        val xmpBuf = xmpBuffer!!
+                        val step = minOf(segmentRemaining, end - i)
+                        System.arraycopy(buffer, i, xmpBuf, xmpLength, step)
+                        xmpLength += step
+                        segmentRemaining -= step
+                        i += step
+                        if (segmentRemaining == 0) {
+                            val xml = String(xmpBuf, 0, xmpLength, StandardCharsets.UTF_8)
+                            parseMotionPhotoContainerLength(xml)?.let { len ->
+                                if (len > 0L) candidateTailLengths.add(len)
+                            }
+                            parseMicroVideoOffset(xml)?.let { off ->
+                                if (off > 0L) candidateTailLengths.add(off)
+                            }
+                            xmpLength = 0
+                            state = ProbeState.PRE_SOS_SEEK_FF
+                        }
+                    }
+
+                    ProbeState.IN_SCAN_DATA -> {
+                        while (i < end && (buffer[i].toInt() and 0xFF) != 0xFF) {
+                            i++
+                        }
+                        if (i < end) {
+                            i++
+                            state = ProbeState.IN_SCAN_MARKER
+                        }
+                    }
+
+                    ProbeState.IN_SCAN_MARKER -> {
+                        val b = buffer[i++].toInt() and 0xFF
+                        when {
+                            b == 0xFF -> Unit
+                            b == 0x00 || b == 0x01 || b in 0xD0..0xD7 -> {
+                                state = ProbeState.IN_SCAN_DATA
+                            }
+                            b == 0xD9 -> {
+                                mainImageEoiEnd = startTotal + (i - offset)
+                                postEoiWindow = 0L
+                                postEoiBytesSeen = 0L
+                                state = ProbeState.POST_EOI
+                            }
+                            else -> {
+                                // Subsequent SOS or table marker inside Progressive JPEG.
+                                state = ProbeState.IN_SCAN_LEN_HI
+                            }
+                        }
+                    }
+
+                    ProbeState.IN_SCAN_LEN_HI -> {
+                        pendingLenHi = buffer[i++].toInt() and 0xFF
+                        state = ProbeState.IN_SCAN_LEN_LO
+                    }
+
+                    ProbeState.IN_SCAN_LEN_LO -> {
+                        val lenLo = buffer[i++].toInt() and 0xFF
+                        val segLen = (pendingLenHi shl 8) or lenLo
+                        if (segLen < 2) {
+                            state = ProbeState.HASH_ONLY
+                        } else {
+                            segmentRemaining = segLen - 2
+                            state = if (segmentRemaining == 0) {
+                                ProbeState.IN_SCAN_DATA
+                            } else {
+                                ProbeState.IN_SCAN_SKIP_SEGMENT
+                            }
+                        }
+                    }
+
+                    ProbeState.IN_SCAN_SKIP_SEGMENT -> {
+                        val step = minOf(segmentRemaining, end - i)
+                        segmentRemaining -= step
+                        i += step
+                        if (segmentRemaining == 0) {
+                            state = ProbeState.IN_SCAN_DATA
+                        }
+                    }
+
+                    ProbeState.POST_EOI -> {
+                        val eoi = mainImageEoiEnd!!
+                        while (i < end) {
+                            val b = buffer[i++].toLong() and 0xFFL
+                            postEoiWindow = (postEoiWindow shl 8) or b
+                            postEoiBytesSeen++
+                            if (postEoiBytesSeen >= MIN_FTYP_BOX_BYTES &&
+                                (postEoiWindow and 0xFFFFFFFFL) == FTYP_FOURCC_LONG
+                            ) {
+                                val boxStartOffset = startTotal + (i - offset) - MIN_FTYP_BOX_BYTES
+                                val boxSize = (postEoiWindow ushr 32) and 0xFFFFFFFFL
+                                if (boxStartOffset >= eoi && isPlausibleFtypBoxSize(boxSize)) {
+                                    recordFtypCandidate(boxStartOffset, boxSize)
+                                }
+                            }
+                        }
                     }
                 }
-            } catch (_: Exception) {
-                false
-            }
-            if (valid) {
-                return videoStart
             }
         }
-        return null
-    }
 
-    private fun hasMainImageEoiBeforeOrAt(stream: InputStream, limit: Long): Boolean {
-        if (limit > MAX_STRIP_BUFFER_BYTES) {
-            return hasMainImageEoiStreaming(stream, limit)
+        fun finish(): MotionPhotoResult {
+            finishedResult?.let { return it }
+            val origHash = digest.digest().toLowerHex()
+            val result = resolveResult(origHash)
+            finishedResult = result
+            return result
         }
-        val bytes = readExact(stream, limit.toInt()) ?: return false
-        return findMainImageEoiEnd(bytes, bytes.size) != null
-    }
 
-    private fun hasMainImageEoiStreaming(stream: InputStream, limit: Long): Boolean {
-        val buf = LimitedByteReader(stream, limit)
-        if (buf.read() != 0xFF || buf.read() != 0xD8) return false
-        var inScan = false
-        while (true) {
-            val b = buf.read()
-            if (b < 0) return false
-            if (!inScan) {
-                if (b != 0xFF) continue
-                var marker = buf.read()
-                while (marker == 0xFF) marker = buf.read()
-                if (marker < 0 || marker == 0x00 || marker == 0xD9) return false
-                if (marker == 0xD8 || marker == 0x01 || marker in 0xD0..0xD7) continue
-                val lenHi = buf.read()
-                val lenLo = buf.read()
-                if (lenHi < 0 || lenLo < 0) return false
-                val segLen = (lenHi shl 8) or lenLo
-                if (segLen < 2) return false
-                if (!buf.skip((segLen - 2).toLong())) return false
-                if (marker == 0xDA) {
-                    inScan = true
-                }
-            } else {
-                if (b != 0xFF) continue
-                var marker = buf.read()
-                while (marker == 0xFF) marker = buf.read()
-                if (marker < 0) return false
-                if (marker == 0x00 || marker in 0xD0..0xD7 || marker == 0x01) continue
-                if (marker == 0xD9) return true
-                // Progressive JPEG may contain subsequent SOS or table segments before final EOI.
-                val lenHi = buf.read()
-                val lenLo = buf.read()
-                if (lenHi < 0 || lenLo < 0) return false
-                val segLen = (lenHi shl 8) or lenLo
-                if (segLen < 2) return false
-                if (!buf.skip((segLen - 2).toLong())) return false
+        private fun resolveResult(origHash: String): MotionPhotoResult {
+            if (!detectMotionPhoto) {
+                return MotionPhotoResult(
+                    isMotionPhoto = false,
+                    strippedBytes = null,
+                    originalSha256 = origHash,
+                    payloadSha256 = origHash,
+                    videoOffset = null,
+                )
             }
-        }
-    }
-
-    private fun isValidMp4FtypBox(header: ByteArray, remainingBytes: Long): Boolean {
-        if (header.size < 8) return false
-        // Bytes 4..7 must be ASCII "ftyp".
-        if (header[4] != 'f'.code.toByte() ||
-            header[5] != 't'.code.toByte() ||
-            header[6] != 'y'.code.toByte() ||
-            header[7] != 'p'.code.toByte()
-        ) {
-            return false
-        }
-        val boxSize = ((header[0].toLong() and 0xFF) shl 24) or
-            ((header[1].toLong() and 0xFF) shl 16) or
-            ((header[2].toLong() and 0xFF) shl 8) or
-            (header[3].toLong() and 0xFF)
-        return when (boxSize) {
-            0L -> remainingBytes >= 8L
-            1L -> remainingBytes >= 16L
-            else -> boxSize >= 8L && boxSize <= remainingBytes
-        }
-    }
-
-    private class LimitedByteReader(
-        private val stream: InputStream,
-        private val limit: Long,
-    ) {
-        private var pos = 0L
-        private val buffer = ByteArray(16 * 1024)
-        private var bufPos = 0
-        private var bufLen = 0
-
-        fun read(): Int {
-            if (pos >= limit) return -1
-            if (bufPos >= bufLen) {
-                val toRead = minOf(buffer.size.toLong(), limit - pos).toInt()
-                val n = stream.read(buffer, 0, toRead)
-                if (n <= 0) return -1
-                bufPos = 0
-                bufLen = n
+            val eoiEnd = mainImageEoiEnd
+            if (eoiEnd == null || candidateTailLengths.isEmpty() || ftypCandidateCount == 0) {
+                return MotionPhotoResult(
+                    isMotionPhoto = false,
+                    strippedBytes = null,
+                    originalSha256 = origHash,
+                    payloadSha256 = origHash,
+                    videoOffset = null,
+                )
             }
-            pos++
-            return buffer[bufPos++].toInt() and 0xFF
-        }
 
-        fun skip(count: Long): Boolean {
-            var remaining = count
-            while (remaining > 0L) {
-                val avail = bufLen - bufPos
-                if (avail > 0) {
-                    val step = minOf(avail.toLong(), remaining).toInt()
-                    bufPos += step
-                    pos += step
-                    remaining -= step
-                } else {
-                    if (pos >= limit) return false
-                    val toRead = minOf(buffer.size.toLong(), remaining, limit - pos).toInt()
-                    val n = stream.read(buffer, 0, toRead)
-                    if (n <= 0) return false
-                    pos += n
-                    remaining -= n
-                }
-            }
-            return true
-        }
-    }
-
-    private class HashingInputStream(
-        private val delegate: InputStream,
-        private val digest: MessageDigest,
-    ) {
-        private val buffer = ByteArray(64 * 1024)
-        private var bufPos = 0
-        private var bufLen = 0
-        var bytesRead: Long = 0L
-            private set
-
-        fun readByte(): Int {
-            if (bufPos >= bufLen) {
-                if (!refill()) return -1
-            }
-            bytesRead++
-            return buffer[bufPos++].toInt() and 0xFF
-        }
-
-        fun readNBytesCompat(count: Int): ByteArray? {
-            val out = ByteArray(count)
-            var offset = 0
-            while (offset < count) {
-                val avail = bufLen - bufPos
-                if (avail <= 0) {
-                    if (!refill()) return null
+            val offsets = ftypOffsets!!
+            val sizes = ftypSizes!!
+            for (tailLength in candidateTailLengths) {
+                val videoStart = totalLength - tailLength
+                if (videoStart < eoiEnd || !isPlausibleVideoStart(videoStart, totalLength)) {
                     continue
                 }
-                val step = minOf(avail, count - offset)
-                System.arraycopy(buffer, bufPos, out, offset, step)
-                bufPos += step
-                offset += step
-                bytesRead += step
-            }
-            return out
-        }
-
-        fun skipExactly(count: Long): Boolean {
-            var remaining = count
-            while (remaining > 0L) {
-                val avail = bufLen - bufPos
-                if (avail <= 0) {
-                    if (!refill()) return false
-                    continue
+                val remainingBytes = totalLength - videoStart
+                for (idx in 0 until ftypCandidateCount) {
+                    if (offsets[idx] == videoStart &&
+                        isValidMp4FtypBoxSize(sizes[idx], remainingBytes)
+                    ) {
+                        return MotionPhotoResult(
+                            isMotionPhoto = true,
+                            strippedBytes = null,
+                            originalSha256 = origHash,
+                            payloadSha256 = origHash,
+                            videoOffset = videoStart,
+                        )
+                    }
                 }
-                val step = minOf(avail.toLong(), remaining).toInt()
-                bufPos += step
-                bytesRead += step
-                remaining -= step
             }
-            return true
+
+            return MotionPhotoResult(
+                isMotionPhoto = false,
+                strippedBytes = null,
+                originalSha256 = origHash,
+                payloadSha256 = origHash,
+                videoOffset = null,
+            )
         }
 
-        fun drainRemaining() {
-            while (bufPos < bufLen || refill()) {
-                val step = bufLen - bufPos
-                bufPos = bufLen
-                bytesRead += step
-            }
+        private fun recordFtypCandidate(offset: Long, boxSize: Long) {
+            if (ftypCandidateCount >= MAX_FTYP_CANDIDATES) return
+            val offsets = ftypOffsets ?: LongArray(MAX_FTYP_CANDIDATES).also { ftypOffsets = it }
+            val sizes = ftypSizes ?: LongArray(MAX_FTYP_CANDIDATES).also { ftypSizes = it }
+            offsets[ftypCandidateCount] = offset
+            sizes[ftypCandidateCount] = boxSize
+            ftypCandidateCount++
         }
 
-        private fun refill(): Boolean {
-            val n = delegate.read(buffer)
-            if (n <= 0) return false
-            digest.update(buffer, 0, n)
-            bufPos = 0
-            bufLen = n
-            return true
+        private enum class ProbeState {
+            SOI_BYTE_0,
+            SOI_BYTE_1,
+            PRE_SOS_SEEK_FF,
+            PRE_SOS_MARKER,
+            PRE_SOS_LEN_HI,
+            PRE_SOS_LEN_LO,
+            SKIP_PRE_SOS_SEGMENT,
+            APP1_CHECK_XMP_HEADER,
+            APP1_READ_XMP_BODY,
+            IN_SCAN_DATA,
+            IN_SCAN_MARKER,
+            IN_SCAN_LEN_HI,
+            IN_SCAN_LEN_LO,
+            IN_SCAN_SKIP_SEGMENT,
+            POST_EOI,
+            HASH_ONLY,
         }
     }
 
     companion object {
         private const val MIN_JPEG_SIZE_BYTES = 4L
         private const val MIN_FTYP_BOX_BYTES = 8L
+        private const val STREAM_BUFFER_BYTES = 64 * 1024
         private const val MAX_STRIP_BUFFER_BYTES = 128L * 1024L * 1024L
         private const val MAX_JPEG_SEGMENT_LENGTH = 65535
+        private const val MAX_FTYP_CANDIDATES = 64
+        private const val FTYP_FOURCC_LONG = 0x66747970L // ASCII "ftyp"
+
+        private fun isPlausibleVideoStart(videoStart: Long, totalLength: Long): Boolean {
+            return videoStart > MIN_JPEG_SIZE_BYTES && videoStart + MIN_FTYP_BOX_BYTES <= totalLength
+        }
+
+        private fun isPlausibleFtypBoxSize(boxSize: Long): Boolean {
+            return boxSize == 0L || boxSize == 1L || boxSize >= MIN_FTYP_BOX_BYTES
+        }
+
+        private fun isValidMp4FtypBoxSize(boxSize: Long, remainingBytes: Long): Boolean {
+            return when (boxSize) {
+                0L -> remainingBytes >= 8L
+                1L -> remainingBytes >= 16L
+                else -> boxSize >= 8L && boxSize <= remainingBytes
+            }
+        }
 
         internal val XMP_HEADER_BYTES: ByteArray =
             "http://ns.adobe.com/xap/1.0/\u0000".toByteArray(StandardCharsets.US_ASCII)
@@ -753,23 +788,6 @@ class MotionPhotoParser : MotionPhotoProcessor {
             if (offset + prefix.size > source.size) return false
             for (i in prefix.indices) {
                 if (source[offset + i] != prefix[i]) return false
-            }
-            return true
-        }
-
-        private fun skipFully(stream: InputStream, count: Long): Boolean {
-            var remaining = count
-            val discard = ByteArray(8 * 1024)
-            while (remaining > 0L) {
-                val skipped = stream.skip(remaining)
-                if (skipped > 0L) {
-                    remaining -= skipped
-                    continue
-                }
-                val toRead = minOf(discard.size.toLong(), remaining).toInt()
-                val n = stream.read(discard, 0, toRead)
-                if (n <= 0) return false
-                remaining -= n
             }
             return true
         }
