@@ -9,6 +9,7 @@ Thumbs.db
 # Go / MyGo
 /dist/
 /build/
+.mygo/
 *.exe
 *.dll
 *.so

@@ -1,0 +1,13 @@
+{
+  "name": "PhotoSend",
+  "identifier": "io.photosend.receiver",
+  "version": "0.1.0",
+  "macos": {
+    "infoPlist": {
+      "LSUIElement": true,
+      "NSPhotoLibraryUsageDescription": "PhotoSend needs access to your Photo Library to silently import synced photos, videos, and Live Photos into the PhotoSend album.",
+      "NSPhotoLibraryAddUsageDescription": "PhotoSend needs permission to save synced photos, videos, and Live Photos to your Photo Library.",
+      "NSLocalNetworkUsageDescription": "PhotoSend listens on your local network and Tailscale so your paired mobile devices can upload photos and videos directly."
+    }
+  }
+}
