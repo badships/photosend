@@ -293,8 +293,8 @@ class SyncForegroundService : Service() {
         const val CHANNEL_ID = "photosend_sync_progress"
         const val NOTIFICATION_ID = 1001
 
-        private const val ACTION_SYNC_TARGET = "com.photosend.android.action.SYNC_TARGET"
-        private const val ACTION_SYNC_ALL = "com.photosend.android.action.SYNC_ALL"
+        private const val ACTION_SYNC_TARGET = "com.badships.photosend.action.SYNC_TARGET"
+        private const val ACTION_SYNC_ALL = "com.badships.photosend.action.SYNC_ALL"
         private const val EXTRA_TARGET_ID = "extra_target_id"
 
         fun startSyncTarget(context: Context, targetId: String) {

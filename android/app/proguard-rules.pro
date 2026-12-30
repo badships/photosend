@@ -21,3 +21,10 @@
 -keepclasseswithmembers class com.photosend.android.model.** {
     kotlinx.serialization.KSerializer serializer(...);
 }
+-keep,includedescriptorclasses class com.photosend.android.update.**$$serializer { *; }
+-keepclassmembers class com.photosend.android.update.** {
+    *** Companion;
+}
+-keepclasseswithmembers class com.photosend.android.update.** {
+    kotlinx.serialization.KSerializer serializer(...);
+}

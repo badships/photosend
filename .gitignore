@@ -30,6 +30,7 @@ DerivedData/
 
 # Android / Gradle / Kotlin
 .gradle/
+.kotlin/
 local.properties
 *.apk
 *.aab

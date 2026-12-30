@@ -1,5 +1,8 @@
 package com.photosend.android.model
 
+import com.photosend.android.update.AppUpdateManager
+import com.photosend.android.update.NoOpAppUpdateManager
+
 /**
  * Schedules or cancels optional best-effort background sync work based on target settings.
  */
@@ -15,6 +18,7 @@ interface AppContainer {
     val syncCoordinator: SyncCoordinator
     val mediaScanner: MediaScanner
     val backgroundSyncScheduler: BackgroundSyncScheduler
+    val appUpdateManager: AppUpdateManager get() = NoOpAppUpdateManager
 }
 
 /**

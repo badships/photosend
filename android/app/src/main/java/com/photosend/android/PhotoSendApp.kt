@@ -23,6 +23,8 @@ import com.photosend.android.network.DefaultEndpointResolver
 import com.photosend.android.network.HttpReceiverTransport
 import com.photosend.android.service.WorkManagerBackgroundSyncScheduler
 import com.photosend.android.sync.SyncEngine
+import com.photosend.android.update.AppUpdateManager
+import com.photosend.android.update.UpdateManagerFactory
 import java.io.File
 
 /**
@@ -83,6 +85,9 @@ class DefaultAppContainer(
 
     override val backgroundSyncScheduler: BackgroundSyncScheduler =
         WorkManagerBackgroundSyncScheduler(appContext)
+
+    override val appUpdateManager: AppUpdateManager =
+        UpdateManagerFactory.create(appContext)
 
     private fun defaultDeviceName(): String {
         return listOfNotNull(

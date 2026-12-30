@@ -157,6 +157,22 @@ class PrivateNetworkGuardTest {
                 PrivateNetworkGuard.validateUrl(url)
             }
         }
+        // Public update hosts must never be permitted on PrivateNetworkGuard.
+        val updateHosts = listOf(
+            "api.github.com",
+            "github.com",
+            "objects.githubusercontent.com",
+            "release-assets.githubusercontent.com",
+        )
+        for (host in updateHosts) {
+            assertFalse("Expected update host '$host' to be blocked", PrivateNetworkGuard.isAllowedPlaintextHost(host))
+            assertThrowsDisallowedHost("Expected HTTPS update URL for '$host' to be blocked") {
+                PrivateNetworkGuard.validateUrl("https://$host/repos/badships/photosend/releases/latest")
+            }
+            assertThrowsDisallowedHost("Expected HTTP update URL for '$host' to be blocked") {
+                PrivateNetworkGuard.validateUrl("http://$host/repos/badships/photosend/releases/latest")
+            }
+        }
     }
 
     @Test

@@ -14,6 +14,7 @@ import com.photosend.android.model.SyncPhase
 import com.photosend.android.model.SyncProgress
 import com.photosend.android.model.SyncResult
 import com.photosend.android.model.Target
+import com.photosend.android.update.AppUpdateUiState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -102,6 +103,10 @@ class MainViewModel(
 
     val progressByTarget: StateFlow<Map<String, SyncProgress>> = appContainer.syncCoordinator.progress
 
+    val updateState: StateFlow<AppUpdateUiState> = appContainer.appUpdateManager.state
+
+    val supportsInAppSelfUpdate: Boolean = appContainer.appUpdateManager.supportsInAppSelfUpdate
+
     val pendingDayOneTarget: StateFlow<Target?> = targets
         .map { list -> list.firstOrNull { !it.dayOneModeCompleted } }
         .stateIn(
@@ -157,6 +162,10 @@ class MainViewModel(
             .distinctUntilChanged()
 
     fun onForegroundResumed(hasCoreMediaPermissions: Boolean) {
+        if (supportsInAppSelfUpdate) {
+            appContainer.appUpdateManager.onForegroundResumed()
+            checkForUpdatesIfDue()
+        }
         if (!hasCoreMediaPermissions) return
         if (targets.value.none { it.dayOneModeCompleted }) return
         if (progressByTarget.value.values.any { it.phase in ACTIVE_SYNC_PHASES }) return
@@ -167,6 +176,39 @@ class MainViewModel(
         }
         syncStarter.startSyncAll()
         lastAutoSyncAtMs = nowMs
+    }
+
+    fun checkForUpdatesIfDue() {
+        if (!supportsInAppSelfUpdate) return
+        viewModelScope.launch {
+            appContainer.appUpdateManager.checkForUpdatesIfDue()
+        }
+    }
+
+    fun checkForUpdatesManually() {
+        if (!supportsInAppSelfUpdate) return
+        viewModelScope.launch {
+            appContainer.appUpdateManager.checkForUpdatesManually()
+        }
+    }
+
+    fun downloadAndInstallUpdate() {
+        if (!supportsInAppSelfUpdate) return
+        viewModelScope.launch {
+            appContainer.appUpdateManager.downloadAndInstall()
+        }
+    }
+
+    fun dismissAvailableUpdate() {
+        if (!supportsInAppSelfUpdate) return
+        viewModelScope.launch {
+            appContainer.appUpdateManager.dismissAvailableUpdate()
+        }
+    }
+
+    fun openInstallPermissionSettings() {
+        if (!supportsInAppSelfUpdate) return
+        appContainer.appUpdateManager.openInstallPermissionSettings()
     }
 
     fun syncTarget(targetId: String) {
