@@ -1,6 +1,7 @@
 package com.photosend.android.ui
 
 import android.os.Build
+import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -14,10 +15,12 @@ import com.photosend.android.model.SyncProgress
 import com.photosend.android.model.SyncResult
 import com.photosend.android.model.Target
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -38,9 +41,22 @@ data class PairingUiState(
     val pairedTargetId: String? = null,
 )
 
+@Immutable
+data class FolderOptionItem(
+    val relativePath: String,
+    val displayName: String,
+    val itemCount: Int,
+    val selected: Boolean,
+    val isDefault: Boolean,
+)
+
+@Immutable
 data class DayOneUiState(
     val isSubmitting: Boolean = false,
     val errorMessage: String? = null,
+    val folderItems: List<FolderOptionItem> = emptyList(),
+    val isLoadingFolders: Boolean = false,
+    val folderError: String? = null,
 )
 
 enum class FolderEnableChoice {
@@ -48,14 +64,17 @@ enum class FolderEnableChoice {
     INCLUDE_EXISTING,
 }
 
+@Immutable
 data class PendingFolderPrompt(
     val targetId: String,
     val folder: MediaFolderInfo,
 )
 
+@Immutable
 data class TargetSettingsUiState(
     val targetId: String? = null,
     val availableFolders: List<MediaFolderInfo> = emptyList(),
+    val folderItems: List<FolderOptionItem> = emptyList(),
     val isLoadingFolders: Boolean = false,
     val folderError: String? = null,
     val pendingFolderPrompt: PendingFolderPrompt? = null,
@@ -74,9 +93,12 @@ class MainViewModel(
     },
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     private val autoSyncCooldownMs: Long = DEFAULT_AUTO_SYNC_COOLDOWN_MS,
+    private val folderCacheTtlMs: Long = DEFAULT_FOLDER_CACHE_TTL_MS,
 ) : ViewModel() {
 
     val targets: StateFlow<List<Target>> = appContainer.targetRepository.targets
+
+    val targetsLoaded: StateFlow<Boolean> = appContainer.targetRepository.targetsLoaded
 
     val progressByTarget: StateFlow<Map<String, SyncProgress>> = appContainer.syncCoordinator.progress
 
@@ -98,6 +120,41 @@ class MainViewModel(
     val settingsState: StateFlow<TargetSettingsUiState> = _settingsState.asStateFlow()
 
     private var lastAutoSyncAtMs: Long? = null
+
+    private var cachedScannedFolders: List<MediaFolderInfo>? = null
+    private var cachedFoldersAtMs: Long? = null
+    private var settingsFolderRequestId: Long = 0L
+    private var dayOneFolderRequestId: Long = 0L
+
+    init {
+        viewModelScope.launch {
+            targets.collect { latestTargets ->
+                _settingsState.update { current ->
+                    val currentTargetId = current.targetId ?: return@update current
+                    if (current.availableFolders.isEmpty()) return@update current
+                    val selected = latestTargets
+                        .firstOrNull { it.id == currentTargetId }
+                        ?.selectedFolders
+                        ?: DEFAULT_SELECTED_FOLDERS
+                    val merged = mergeFolders(current.availableFolders, selected)
+                    val mapped = mapToFolderItems(merged, selected)
+                    if (mapped == current.folderItems && merged == current.availableFolders) {
+                        current
+                    } else {
+                        current.copy(
+                            availableFolders = merged,
+                            folderItems = mapped,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun targetFlow(targetId: String): Flow<Target?> =
+        targets
+            .map { list -> list.firstOrNull { it.id == targetId } }
+            .distinctUntilChanged()
 
     fun onForegroundResumed(hasCoreMediaPermissions: Boolean) {
         if (!hasCoreMediaPermissions) return
@@ -155,45 +212,176 @@ class MainViewModel(
         _pairingState.update { it.copy(pairedTargetId = null) }
     }
 
-    fun applyDayOneChoice(targetId: String, choice: DayOneChoice) {
-        if (_dayOneState.value.isSubmitting) return
-        _dayOneState.value = DayOneUiState(isSubmitting = true)
+    fun clearDayOneError() {
+        _dayOneState.update { it.copy(errorMessage = null) }
+    }
+
+    fun loadFoldersForDayOne(targetId: String, forceRefresh: Boolean = false) {
+        if (!forceRefresh) {
+            val cached = getValidCachedFolders()
+            if (cached != null) {
+                val items = buildDayOneFolderItems(cached)
+                _dayOneState.update {
+                    it.copy(
+                        folderItems = items,
+                        isLoadingFolders = false,
+                        folderError = null,
+                    )
+                }
+                return
+            }
+        }
+
+        val requestId = ++dayOneFolderRequestId
+        _dayOneState.update { current ->
+            val provisional = current.folderItems.ifEmpty {
+                buildDayOneFolderItems(cachedScannedFolders.orEmpty())
+            }
+            current.copy(
+                folderItems = provisional,
+                isLoadingFolders = true,
+                folderError = null,
+            )
+        }
+
         viewModelScope.launch {
-            if (choice == DayOneChoice.ALL_EXISTING) {
-                withContext(Dispatchers.IO) {
-                    appContainer.targetRepository.updateTarget(targetId) {
-                        it.copy(dayOneModeCompleted = true, lastError = null)
-                    }
+            try {
+                val scanned = withContext(Dispatchers.IO) {
+                    appContainer.mediaScanner.listFolders()
                 }
-                _dayOneState.value = DayOneUiState()
-                syncStarter.startSyncTarget(targetId)
-                return@launch
-            }
-
-            val result = withContext(Dispatchers.IO) {
-                appContainer.syncCoordinator.applyDayOneChoice(targetId, choice)
-            }
-            when (result) {
-                is SyncResult.Success -> {
-                    _dayOneState.value = DayOneUiState()
+                storeCachedFolders(scanned)
+                if (requestId != dayOneFolderRequestId) return@launch
+                _dayOneState.update { current ->
+                    current.copy(
+                        folderItems = buildDayOneFolderItems(scanned),
+                        isLoadingFolders = false,
+                        folderError = null,
+                    )
                 }
-
-                is SyncResult.Failure -> {
-                    _dayOneState.value = DayOneUiState(
-                        errorMessage = sanitizeErrorMessage(result.message, "首日初始化失败，请重试"),
+            } catch (e: Exception) {
+                if (requestId != dayOneFolderRequestId) return@launch
+                _dayOneState.update { current ->
+                    current.copy(
+                        folderItems = current.folderItems.ifEmpty {
+                            buildDayOneFolderItems(cachedScannedFolders.orEmpty())
+                        },
+                        isLoadingFolders = false,
+                        folderError = sanitizeErrorMessage(e.message, "无法读取相册目录列表"),
                     )
                 }
             }
         }
     }
 
-    fun loadFoldersForTarget(targetId: String) {
+    fun applyDayOneChoice(
+        targetId: String,
+        choice: DayOneChoice,
+        selectedFolders: Set<String> = targets.value
+            .firstOrNull { it.id == targetId }
+            ?.selectedFolders
+            ?: DEFAULT_SELECTED_FOLDERS,
+    ) {
+        if (_dayOneState.value.isSubmitting) return
+        val normalizedFolders = selectedFolders
+            .map(::normalizeFolderPath)
+            .filter { it.isNotEmpty() }
+            .toSet()
+        if (normalizedFolders.isEmpty()) {
+            _dayOneState.update {
+                it.copy(
+                    isSubmitting = false,
+                    errorMessage = EMPTY_FOLDER_SELECTION_ERROR,
+                )
+            }
+            return
+        }
+
+        _dayOneState.update {
+            it.copy(
+                isSubmitting = true,
+                errorMessage = null,
+            )
+        }
+        viewModelScope.launch {
+            if (choice == DayOneChoice.ALL_EXISTING) {
+                val updated = withContext(Dispatchers.IO) {
+                    appContainer.targetRepository.updateTarget(targetId) {
+                        it.copy(
+                            selectedFolders = normalizedFolders,
+                            dayOneModeCompleted = true,
+                            lastError = null,
+                        )
+                    }
+                }
+                if (updated == null) {
+                    _dayOneState.update {
+                        it.copy(
+                            isSubmitting = false,
+                            errorMessage = "未找到该接收端，请返回重试",
+                        )
+                    }
+                    return@launch
+                }
+                _dayOneState.update { it.copy(isSubmitting = false, errorMessage = null) }
+                syncStarter.startSyncTarget(targetId)
+                return@launch
+            }
+
+            val result = withContext(Dispatchers.IO) {
+                appContainer.syncCoordinator.applyDayOneChoice(
+                    targetId = targetId,
+                    choice = DayOneChoice.NEW_ONLY,
+                    selectedFolders = normalizedFolders,
+                )
+            }
+            when (result) {
+                is SyncResult.Success -> {
+                    _dayOneState.update { it.copy(isSubmitting = false, errorMessage = null) }
+                }
+
+                is SyncResult.Failure -> {
+                    _dayOneState.update {
+                        it.copy(
+                            isSubmitting = false,
+                            errorMessage = sanitizeErrorMessage(result.message, "首日初始化失败，请重试"),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun loadFoldersForTarget(targetId: String, forceRefresh: Boolean = false) {
         val previous = _settingsState.value
         if (previous.isApplyingFolderChoice && previous.targetId == targetId) return
-        val currentTarget = targets.value.firstOrNull { it.id == targetId }
+        val currentSelected = targets.value.firstOrNull { it.id == targetId }?.selectedFolders
+            ?: DEFAULT_SELECTED_FOLDERS
+
+        if (!forceRefresh) {
+            val cached = getValidCachedFolders()
+            if (cached != null) {
+                val merged = mergeFolders(cached, currentSelected)
+                _settingsState.value = TargetSettingsUiState(
+                    targetId = targetId,
+                    availableFolders = merged,
+                    folderItems = mapToFolderItems(merged, currentSelected),
+                    isLoadingFolders = false,
+                    folderError = null,
+                )
+                return
+            }
+        }
+
+        val requestId = ++settingsFolderRequestId
+        val provisionalFolders = if (previous.targetId == targetId && previous.availableFolders.isNotEmpty()) {
+            previous.availableFolders
+        } else {
+            mergeFolders(cachedScannedFolders.orEmpty(), currentSelected)
+        }
         _settingsState.value = TargetSettingsUiState(
             targetId = targetId,
-            availableFolders = mergeFolders(emptyList(), currentTarget?.selectedFolders ?: DEFAULT_SELECTED_FOLDERS),
+            availableFolders = provisionalFolders,
+            folderItems = mapToFolderItems(provisionalFolders, currentSelected),
             isLoadingFolders = true,
         )
 
@@ -202,14 +390,17 @@ class MainViewModel(
                 val scanned = withContext(Dispatchers.IO) {
                     appContainer.mediaScanner.listFolders()
                 }
+                storeCachedFolders(scanned)
                 val latestSelected = targets.value.firstOrNull { it.id == targetId }?.selectedFolders
                     ?: DEFAULT_SELECTED_FOLDERS
                 _settingsState.update { current ->
-                    if (current.targetId != targetId) {
+                    if (current.targetId != targetId || requestId != settingsFolderRequestId) {
                         current
                     } else {
+                        val merged = mergeFolders(scanned, latestSelected)
                         current.copy(
-                            availableFolders = mergeFolders(scanned, latestSelected),
+                            availableFolders = merged,
+                            folderItems = mapToFolderItems(merged, latestSelected),
                             isLoadingFolders = false,
                             folderError = null,
                         )
@@ -219,11 +410,17 @@ class MainViewModel(
                 val latestSelected = targets.value.firstOrNull { it.id == targetId }?.selectedFolders
                     ?: DEFAULT_SELECTED_FOLDERS
                 _settingsState.update { current ->
-                    if (current.targetId != targetId) {
+                    if (current.targetId != targetId || requestId != settingsFolderRequestId) {
                         current
                     } else {
+                        val fallbackFolders = if (current.availableFolders.isNotEmpty()) {
+                            mergeFolders(current.availableFolders, latestSelected)
+                        } else {
+                            mergeFolders(emptyList(), latestSelected)
+                        }
                         current.copy(
-                            availableFolders = mergeFolders(emptyList(), latestSelected),
+                            availableFolders = fallbackFolders,
+                            folderItems = mapToFolderItems(fallbackFolders, latestSelected),
                             isLoadingFolders = false,
                             folderError = sanitizeErrorMessage(e.message, "无法读取相册目录列表"),
                         )
@@ -401,6 +598,47 @@ class MainViewModel(
         }
     }
 
+    private fun getValidCachedFolders(): List<MediaFolderInfo>? {
+        val folders = cachedScannedFolders ?: return null
+        val cachedAt = cachedFoldersAtMs ?: return null
+        val nowMs = clockMs()
+        if (nowMs < cachedAt || nowMs - cachedAt >= folderCacheTtlMs) {
+            return null
+        }
+        return folders
+    }
+
+    private fun storeCachedFolders(folders: List<MediaFolderInfo>) {
+        cachedScannedFolders = folders
+        cachedFoldersAtMs = clockMs()
+    }
+
+    private fun buildDayOneFolderItems(scanned: List<MediaFolderInfo>): List<FolderOptionItem> {
+        val nonEmpty = scanned.filter { it.itemCount > 0 }
+        val merged = mergeFolders(nonEmpty, DEFAULT_SELECTED_FOLDERS)
+        return mapToFolderItems(merged, DEFAULT_SELECTED_FOLDERS)
+    }
+
+    private fun mapToFolderItems(
+        folders: List<MediaFolderInfo>,
+        selectedFolders: Set<String>,
+    ): List<FolderOptionItem> {
+        val normalizedSelected = selectedFolders
+            .map(::normalizeFolderPath)
+            .filter { it.isNotEmpty() }
+            .toSet()
+        return folders.map { folder ->
+            val path = normalizeFolderPath(folder.relativePath)
+            FolderOptionItem(
+                relativePath = path,
+                displayName = folder.displayName,
+                itemCount = folder.itemCount,
+                selected = path in normalizedSelected,
+                isDefault = path in DEFAULT_SELECTED_FOLDERS,
+            )
+        }
+    }
+
     private fun mergeFolders(
         scanned: List<MediaFolderInfo>,
         selectedFolders: Set<String>,
@@ -448,6 +686,8 @@ class MainViewModel(
 
     companion object {
         const val DEFAULT_AUTO_SYNC_COOLDOWN_MS: Long = 10_000L
+        const val DEFAULT_FOLDER_CACHE_TTL_MS: Long = 60_000L
+        const val EMPTY_FOLDER_SELECTION_ERROR: String = "请至少勾选 1 个同步目录"
 
         private val ACTIVE_SYNC_PHASES = setOf(
             SyncPhase.PROBING,

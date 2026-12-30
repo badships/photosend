@@ -20,6 +20,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -236,12 +237,75 @@ class DataStoreTargetRepositoryTest {
         )
         try {
             assertTrue("Expected StateFlow cache to be empty before first emission", repo.targets.value.isEmpty())
+            assertFalse("Expected targetsLoaded to be false before first emission", repo.targetsLoaded.value)
             val direct = repo.listTargets()
             assertEquals(listOf(seeded), direct)
             assertEquals(listOf(seeded), repo.targets.value)
+            assertTrue("Expected targetsLoaded to be true after listTargets()", repo.targetsLoaded.value)
         } finally {
             collectorJob.cancel()
             writerJob.cancelAndJoin()
+        }
+    }
+
+    @Test
+    fun targetsLoadedTransitionsToTrueOnFirstEmissionAndAfterCrudMethods() = runTest {
+        val file = newDataStoreFile("targets-loaded-emission")
+        val storeJob = SupervisorJob()
+        val storeScope = CoroutineScope(storeJob + Dispatchers.IO)
+        val dataStore = createDataStore(file, storeScope)
+
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val collectorJob = Job()
+        val collectorScope = CoroutineScope(collectorJob + dispatcher)
+        val repo = DataStoreTargetRepository(
+            dataStore = dataStore,
+            scope = collectorScope,
+        )
+        try {
+            assertFalse(repo.targetsLoaded.value)
+            testScheduler.advanceUntilIdle()
+            repo.targetsLoaded.first { it }
+            assertTrue(repo.targetsLoaded.value)
+        } finally {
+            collectorJob.cancel()
+            storeJob.cancelAndJoin()
+        }
+
+        // Verify direct CRUD operations also transition targetsLoaded to true before collector runs.
+        val sample = Target(
+            id = "t-crud",
+            name = "Receiver",
+            lanHost = "192.168.1.20",
+            port = 47831,
+            deviceId = "dev-crud",
+        )
+        val crudActions: List<suspend (DataStoreTargetRepository) -> Unit> = listOf(
+            { it.listTargets() },
+            { it.getTarget("missing") },
+            { it.upsertTarget(sample) },
+            { it.updateTarget("missing") { t -> t } },
+            { it.deleteTarget("missing") },
+        )
+        crudActions.forEachIndexed { idx, action ->
+            val crudFile = newDataStoreFile("targets-loaded-crud-$idx")
+            val crudStoreJob = SupervisorJob()
+            val crudStoreScope = CoroutineScope(crudStoreJob + Dispatchers.IO)
+            val crudDataStore = createDataStore(crudFile, crudStoreScope)
+            val unstartedJob = Job()
+            val unstartedScope = CoroutineScope(unstartedJob + StandardTestDispatcher(testScheduler))
+            val crudRepo = DataStoreTargetRepository(
+                dataStore = crudDataStore,
+                scope = unstartedScope,
+            )
+            try {
+                assertFalse("Case $idx must start with targetsLoaded == false", crudRepo.targetsLoaded.value)
+                action(crudRepo)
+                assertTrue("Case $idx must set targetsLoaded == true", crudRepo.targetsLoaded.value)
+            } finally {
+                unstartedJob.cancel()
+                crudStoreJob.cancelAndJoin()
+            }
         }
     }
 

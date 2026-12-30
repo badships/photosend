@@ -52,6 +52,7 @@ class InMemoryClientDeviceIdStore(
  */
 interface TargetRepository {
     val targets: StateFlow<List<Target>>
+    val targetsLoaded: StateFlow<Boolean>
     suspend fun listTargets(): List<Target> = targets.value
     suspend fun getTarget(targetId: String): Target?
     suspend fun upsertTarget(target: Target)
@@ -296,7 +297,11 @@ class InMemoryMediaProbeCache : MediaProbeCache {
 interface SyncCoordinator {
     val progress: StateFlow<Map<String, SyncProgress>>
     suspend fun pair(rawPayloadJson: String, deviceName: String): Result<Target>
-    suspend fun applyDayOneChoice(targetId: String, choice: DayOneChoice): SyncResult
+    suspend fun applyDayOneChoice(
+        targetId: String,
+        choice: DayOneChoice,
+        selectedFolders: Set<String>? = null,
+    ): SyncResult
     suspend fun enableFolderWithBaseline(targetId: String, relativeFolder: String): Result<Target>
     suspend fun syncTarget(targetId: String): SyncResult
     suspend fun syncAllEligible(): Map<String, SyncResult>

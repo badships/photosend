@@ -448,6 +448,7 @@ class SyncEnginePairingDedupTest {
                 private val stored = mutableListOf(existing)
                 private val emptyFlow = MutableStateFlow<List<Target>>(emptyList())
                 override val targets: StateFlow<List<Target>> = emptyFlow.asStateFlow()
+                override val targetsLoaded: StateFlow<Boolean> = MutableStateFlow(false).asStateFlow()
                 override suspend fun listTargets(): List<Target> = stored.toList()
                 override suspend fun getTarget(targetId: String): Target? = stored.firstOrNull { it.id == targetId }
                 override suspend fun upsertTarget(target: Target) {
@@ -571,6 +572,7 @@ class SyncEnginePairingDedupTest {
     private class InMemoryTargetRepo : TargetRepository {
         private val _targets = MutableStateFlow<List<Target>>(emptyList())
         override val targets: StateFlow<List<Target>> = _targets.asStateFlow()
+        override val targetsLoaded: StateFlow<Boolean> = MutableStateFlow(true).asStateFlow()
         @Volatile
         var upsertFailure: Throwable? = null
 

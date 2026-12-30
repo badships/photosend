@@ -1,15 +1,23 @@
 package com.photosend.android.ui
 
 import android.Manifest
-import android.annotation.SuppressLint
+import android.util.Size
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
+import androidx.camera.core.SurfaceOrientedMeteringPointFactory
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,6 +29,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
@@ -50,6 +59,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -57,22 +70,16 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import com.google.zxing.BarcodeFormat
-import com.google.zxing.BinaryBitmap
-import com.google.zxing.DecodeHintType
-import com.google.zxing.MultiFormatReader
-import com.google.zxing.NotFoundException
-import com.google.zxing.PlanarYUVLuminanceSource
-import com.google.zxing.common.HybridBinarizer
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 private const val PAIRING_JSON_PLACEHOLDER = """{
   "v": 1,
-  "name": "My Mac",
+  "name": "My Computer",
   "lan_host": "192.168.1.20",
   "tailscale_host": "100.64.0.10",
-  "port": 48321,
+  "port": 47831,
   "pairing_token": "<pairing-token>"
 }"""
 
@@ -360,6 +367,7 @@ private fun CameraQrPreview(
     val mainExecutor = remember(context) { ContextCompat.getMainExecutor(context) }
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
     val previewView = remember { PreviewView(context) }
+    var boundCamera by remember { mutableStateOf<Camera?>(null) }
     val currentOnQrDecoded = remember { mutableStateOf(onQrDecoded) }
     val currentEnabled = remember { AtomicBoolean(enabled) }
 
@@ -386,7 +394,17 @@ private fun CameraQrPreview(
                 val preview = Preview.Builder().build().also {
                     it.setSurfaceProvider(previewView.surfaceProvider)
                 }
+                val resolutionSelector = ResolutionSelector.Builder()
+                    .setResolutionStrategy(
+                        ResolutionStrategy(
+                            Size(1280, 720),
+                            ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER,
+                        ),
+                    )
+                    .build()
                 val imageAnalysis = ImageAnalysis.Builder()
+                    .setResolutionSelector(resolutionSelector)
+                    .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                     .build()
                     .also {
@@ -395,12 +413,25 @@ private fun CameraQrPreview(
 
                 try {
                     cameraProvider.unbindAll()
-                    cameraProvider.bindToLifecycle(
+                    val camera = cameraProvider.bindToLifecycle(
                         lifecycleOwner,
                         CameraSelector.DEFAULT_BACK_CAMERA,
                         preview,
                         imageAnalysis,
                     )
+                    boundCamera = camera
+                    previewView.post {
+                        if (boundCamera !== camera) return@post
+                        val hasLayoutSize = previewView.width > 0 && previewView.height > 0
+                        val factory = if (hasLayoutSize) {
+                            previewView.meteringPointFactory
+                        } else {
+                            SurfaceOrientedMeteringPointFactory(1f, 1f)
+                        }
+                        val cx = if (hasLayoutSize) previewView.width / 2f else 0.5f
+                        val cy = if (hasLayoutSize) previewView.height / 2f else 0.5f
+                        triggerFocusAndMetering(camera, factory.createPoint(cx, cy))
+                    }
                 } catch (_: Exception) {
                     // Camera unavailable on device/emulator without back camera.
                 }
@@ -410,92 +441,112 @@ private fun CameraQrPreview(
 
         onDispose {
             currentEnabled.set(false)
+            boundCamera = null
             boundProvider?.unbindAll()
             analysisExecutor.shutdown()
         }
     }
 
-    AndroidView(
-        factory = { previewView },
-        modifier = modifier,
-    )
+    Box(
+        modifier = modifier.pointerInput(previewView) {
+            detectTapGestures { offset ->
+                val camera = boundCamera ?: return@detectTapGestures
+                val meteringPoint = previewView.meteringPointFactory.createPoint(offset.x, offset.y)
+                triggerFocusAndMetering(camera, meteringPoint)
+            }
+        },
+    ) {
+        AndroidView(
+            factory = { previewView },
+            modifier = Modifier.fillMaxSize(),
+        )
+        ViewfinderCornerOverlay(
+            modifier = Modifier.fillMaxSize(),
+        )
+        Text(
+            text = "轻触画面对焦",
+            style = MaterialTheme.typography.labelMedium,
+            color = Color.White,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 12.dp)
+                .background(
+                    color = Color.Black.copy(alpha = 0.45f),
+                    shape = RoundedCornerShape(12.dp),
+                )
+                .padding(horizontal = 10.dp, vertical = 4.dp),
+        )
+    }
+}
+
+private fun triggerFocusAndMetering(
+    camera: Camera,
+    meteringPoint: androidx.camera.core.MeteringPoint,
+) {
+    try {
+        val action = FocusMeteringAction.Builder(
+            meteringPoint,
+            FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE,
+        )
+            .setAutoCancelDuration(3, TimeUnit.SECONDS)
+            .build()
+        camera.cameraControl.startFocusAndMetering(action)
+    } catch (_: Exception) {
+        // Focus/metering may be unsupported on virtual or fixed-focus cameras.
+    }
+}
+
+@Composable
+private fun ViewfinderCornerOverlay(modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val shortSide = minOf(size.width, size.height)
+        val boxSize = shortSide * QrCodeDecoder.ROI_RATIO
+        val left = (size.width - boxSize) / 2f
+        val top = (size.height - boxSize) / 2f
+        val right = left + boxSize
+        val bottom = top + boxSize
+        val cornerLength = boxSize * 0.14f
+        val strokeWidth = 3.dp.toPx()
+        val color = Color.White.copy(alpha = 0.9f)
+
+        // Top-left
+        drawLine(color, Offset(left, top), Offset(left + cornerLength, top), strokeWidth, StrokeCap.Round)
+        drawLine(color, Offset(left, top), Offset(left, top + cornerLength), strokeWidth, StrokeCap.Round)
+        // Top-right
+        drawLine(color, Offset(right, top), Offset(right - cornerLength, top), strokeWidth, StrokeCap.Round)
+        drawLine(color, Offset(right, top), Offset(right, top + cornerLength), strokeWidth, StrokeCap.Round)
+        // Bottom-left
+        drawLine(color, Offset(left, bottom), Offset(left + cornerLength, bottom), strokeWidth, StrokeCap.Round)
+        drawLine(color, Offset(left, bottom), Offset(left, bottom - cornerLength), strokeWidth, StrokeCap.Round)
+        // Bottom-right
+        drawLine(color, Offset(right, bottom), Offset(right - cornerLength, bottom), strokeWidth, StrokeCap.Round)
+        drawLine(color, Offset(right, bottom), Offset(right, bottom - cornerLength), strokeWidth, StrokeCap.Round)
+    }
 }
 
 private class QrCodeAnalyzer(
     private val onQrDecoded: (String) -> Unit,
 ) : ImageAnalysis.Analyzer {
 
-    private val reader = MultiFormatReader().apply {
-        setHints(
-            mapOf(
-                DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
-            ),
-        )
-    }
+    private val decoder = QrCodeDecoder()
 
-    @SuppressLint("UnsafeOptInUsageError")
     override fun analyze(image: ImageProxy) {
         try {
             val plane = image.planes.firstOrNull() ?: return
-            val width = image.width
-            val height = image.height
-            val data = extractLumaPlane(plane, width, height)
-            val source = PlanarYUVLuminanceSource(
-                data,
-                width,
-                height,
-                0,
-                0,
-                width,
-                height,
-                false,
+            val text = decoder.decode(
+                buffer = plane.buffer,
+                width = image.width,
+                height = image.height,
+                rowStride = plane.rowStride,
+                pixelStride = plane.pixelStride,
             )
-            val bitmap = BinaryBitmap(HybridBinarizer(source))
-            val result = reader.decodeWithState(bitmap)
-            val text = result.text?.takeIf { it.isNotBlank() }
             if (text != null) {
                 onQrDecoded(text)
             }
-        } catch (_: NotFoundException) {
-            // No QR code in the current frame.
         } catch (_: Exception) {
             // Ignore malformed transient frames without logging raw payloads.
         } finally {
-            reader.reset()
             image.close()
         }
-    }
-
-    private fun extractLumaPlane(
-        plane: ImageProxy.PlaneProxy,
-        width: Int,
-        height: Int,
-    ): ByteArray {
-        val buffer = plane.buffer
-        buffer.rewind()
-        val rowStride = plane.rowStride
-        val pixelStride = plane.pixelStride
-
-        if (pixelStride == 1 && rowStride == width) {
-            val bytes = ByteArray(buffer.remaining())
-            buffer.get(bytes)
-            return bytes
-        }
-
-        val output = ByteArray(width * height)
-        val rowBuffer = ByteArray(rowStride)
-        for (y in 0 until height) {
-            val bytesToRead = minOf(rowStride, buffer.remaining())
-            if (bytesToRead <= 0) break
-            buffer.get(rowBuffer, 0, bytesToRead)
-            val outOffset = y * width
-            for (x in 0 until width) {
-                val srcIndex = x * pixelStride
-                if (srcIndex < bytesToRead) {
-                    output[outOffset + x] = rowBuffer[srcIndex]
-                }
-            }
-        }
-        return output
     }
 }

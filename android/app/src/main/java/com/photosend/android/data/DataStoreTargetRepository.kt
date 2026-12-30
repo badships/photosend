@@ -52,6 +52,9 @@ class DataStoreTargetRepository(
     private val _targets = MutableStateFlow<List<Target>>(emptyList())
     override val targets: StateFlow<List<Target>> = _targets.asStateFlow()
 
+    private val _targetsLoaded = MutableStateFlow(false)
+    override val targetsLoaded: StateFlow<Boolean> = _targetsLoaded.asStateFlow()
+
     init {
         scope.launch {
             dataStore.data
@@ -64,6 +67,7 @@ class DataStoreTargetRepository(
                 }
                 .collect { prefs ->
                     _targets.value = decodeTargets(prefs)
+                    _targetsLoaded.value = true
                 }
         }
     }
@@ -98,6 +102,7 @@ class DataStoreTargetRepository(
         return writeMutex.withLock {
             val current = readTargetsFromStore()
             _targets.value = current
+            _targetsLoaded.value = true
             current
         }
     }
@@ -106,6 +111,7 @@ class DataStoreTargetRepository(
         return writeMutex.withLock {
             val current = readTargetsFromStore()
             _targets.value = current
+            _targetsLoaded.value = true
             current.firstOrNull { it.id == targetId }
         }
     }
@@ -124,6 +130,7 @@ class DataStoreTargetRepository(
                 prefs[TARGETS_KEY] = json.encodeToString(listSerializer, updated)
             }
             _targets.value = updated
+            _targetsLoaded.value = true
         }
     }
 
@@ -148,6 +155,7 @@ class DataStoreTargetRepository(
             if (updated != null) {
                 _targets.value = updated!!
             }
+            _targetsLoaded.value = true
             result
         }
     }
@@ -166,6 +174,7 @@ class DataStoreTargetRepository(
             if (updated != null) {
                 _targets.value = updated!!
             }
+            _targetsLoaded.value = true
         }
     }
 

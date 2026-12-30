@@ -364,6 +364,7 @@ class MainViewModelAutoSyncTest {
     private class FakeTargetRepository(initial: List<Target>) : TargetRepository {
         private val _targets = MutableStateFlow(initial)
         override val targets: StateFlow<List<Target>> = _targets.asStateFlow()
+        override val targetsLoaded: StateFlow<Boolean> = MutableStateFlow(true).asStateFlow()
 
         fun setTargets(list: List<Target>) {
             _targets.value = list
@@ -404,7 +405,11 @@ class MainViewModelAutoSyncTest {
         override suspend fun pair(rawPayloadJson: String, deviceName: String): Result<Target> =
             Result.failure(UnsupportedOperationException())
 
-        override suspend fun applyDayOneChoice(targetId: String, choice: DayOneChoice): SyncResult =
+        override suspend fun applyDayOneChoice(
+            targetId: String,
+            choice: DayOneChoice,
+            selectedFolders: Set<String>?,
+        ): SyncResult =
             SyncResult.Success(SyncSummary(targetId = targetId))
 
         override suspend fun enableFolderWithBaseline(

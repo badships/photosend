@@ -129,11 +129,12 @@ class MediaStoreScanner(
             MediaStore.MediaColumns.IS_PENDING,
         )
         val entries = mutableListOf<MediaIndexEntry>()
-        val cursor = queryWithTrashedFallback(
+        val cursor = queryWithSelectionAndTrashedFallback(
             baseProjection = baseProjection,
+            selectionBuilder = { includeTrashed -> buildFolderSelection(includeTrashed = includeTrashed) },
             tryIncludeTrashed = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R,
-        ) { projection ->
-            resolver.query(collection, projection.toTypedArray(), null, null, null)
+        ) { projection, selection ->
+            resolver.query(collection, projection.toTypedArray(), selection, null, null)
         } ?: return entries
 
         cursor.use { c ->
@@ -194,11 +195,12 @@ class MediaStoreScanner(
             MediaStore.MediaColumns.IS_PENDING,
         )
         val entries = mutableListOf<MediaIndexEntry>()
-        val cursor = queryWithTrashedFallback(
+        val cursor = queryWithSelectionAndTrashedFallback(
             baseProjection = baseProjection,
+            selectionBuilder = { includeTrashed -> buildFolderSelection(includeTrashed = includeTrashed) },
             tryIncludeTrashed = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R,
-        ) { projection ->
-            resolver.query(collection, projection.toTypedArray(), null, null, null)
+        ) { projection, selection ->
+            resolver.query(collection, projection.toTypedArray(), selection, null, null)
         } ?: return entries
 
         cursor.use { c ->
@@ -254,11 +256,12 @@ class MediaStoreScanner(
             MediaStore.MediaColumns.SIZE,
             MediaStore.MediaColumns.IS_PENDING,
         )
-        val cursor = queryWithTrashedFallback(
+        val cursor = queryWithSelectionAndTrashedFallback(
             baseProjection = baseProjection,
+            selectionBuilder = { includeTrashed -> buildFolderSelection(includeTrashed = includeTrashed) },
             tryIncludeTrashed = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R,
-        ) { projection ->
-            resolver.query(collection, projection.toTypedArray(), null, null, null)
+        ) { projection, selection ->
+            resolver.query(collection, projection.toTypedArray(), selection, null, null)
         } ?: return
 
         cursor.use { c ->
@@ -428,6 +431,9 @@ class MediaStoreScanner(
     )
 
     companion object {
+        internal const val COLUMN_SIZE = "_size"
+        internal const val COLUMN_IS_PENDING = "is_pending"
+        internal const val COLUMN_RELATIVE_PATH = "relative_path"
         internal const val COLUMN_IS_TRASHED = "is_trashed"
 
         internal fun isEligibleMediaRow(
@@ -436,15 +442,24 @@ class MediaStoreScanner(
             isTrashed: Int,
         ): Boolean = sizeBytes > 0L && isPending == 0 && isTrashed == 0
 
-        internal fun <T> queryWithTrashedFallback(
+        internal fun buildFolderSelection(
+            includeTrashed: Boolean,
+            trashedColumn: String = COLUMN_IS_TRASHED,
+        ): String {
+            val base = "$COLUMN_SIZE > 0 AND $COLUMN_IS_PENDING = 0 AND $COLUMN_RELATIVE_PATH IS NOT NULL"
+            return if (includeTrashed) "$base AND $trashedColumn = 0" else base
+        }
+
+        internal fun <T> queryWithSelectionAndTrashedFallback(
             baseProjection: List<String>,
+            selectionBuilder: (includeTrashed: Boolean) -> String?,
             trashedColumn: String = COLUMN_IS_TRASHED,
             tryIncludeTrashed: Boolean,
-            executeQuery: (List<String>) -> T?,
+            executeQuery: (projection: List<String>, selection: String?) -> T?,
         ): T? {
             if (tryIncludeTrashed) {
                 try {
-                    return executeQuery(baseProjection + trashedColumn)
+                    return executeQuery(baseProjection + trashedColumn, selectionBuilder(true))
                 } catch (_: IllegalArgumentException) {
                     // Provider does not support IS_TRASHED; fall back without it.
                 } catch (_: SecurityException) {
@@ -452,13 +467,26 @@ class MediaStoreScanner(
                 }
             }
             return try {
-                executeQuery(baseProjection)
+                executeQuery(baseProjection, selectionBuilder(false))
             } catch (_: SecurityException) {
                 null
             } catch (_: IllegalArgumentException) {
                 null
             }
         }
+
+        internal fun <T> queryWithTrashedFallback(
+            baseProjection: List<String>,
+            trashedColumn: String = COLUMN_IS_TRASHED,
+            tryIncludeTrashed: Boolean,
+            executeQuery: (List<String>) -> T?,
+        ): T? = queryWithSelectionAndTrashedFallback(
+            baseProjection = baseProjection,
+            selectionBuilder = { null },
+            trashedColumn = trashedColumn,
+            tryIncludeTrashed = tryIncludeTrashed,
+            executeQuery = { projection, _ -> executeQuery(projection) },
+        )
 
         internal fun resolveFallbackTimestampMs(
             dateTakenMs: Long,

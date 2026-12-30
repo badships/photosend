@@ -42,6 +42,17 @@ object PermissionsHelper {
         return requiredRuntimePermissions(sdkInt).filterNot { isGranted(context, it) }
     }
 
+    fun missingOnboardingPermissions(
+        context: Context,
+        sdkInt: Int = Build.VERSION.SDK_INT,
+    ): List<String> {
+        val missing = missingPermissions(context, sdkInt).toMutableList()
+        if (!hasCameraPermission(context)) {
+            missing.add(Manifest.permission.CAMERA)
+        }
+        return missing
+    }
+
     fun hasAllPermissions(
         context: Context,
         sdkInt: Int = Build.VERSION.SDK_INT,

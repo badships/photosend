@@ -55,6 +55,9 @@ class MainActivity : ComponentActivity() {
                     val hasCoreMediaPermissions = remember(permissionRefreshTick) {
                         PermissionsHelper.hasCoreMediaPermissions(this@MainActivity)
                     }
+                    val hasCameraPermission = remember(permissionRefreshTick) {
+                        PermissionsHelper.hasCameraPermission(this@MainActivity)
+                    }
 
                     val lifecycleOwner = LocalLifecycleOwner.current
                     DisposableEffect(lifecycleOwner) {
@@ -81,8 +84,17 @@ class MainActivity : ComponentActivity() {
                         viewModel = viewModel,
                         missingPermissions = missingPermissions,
                         hasCoreMediaPermissions = hasCoreMediaPermissions,
+                        hasCameraPermission = hasCameraPermission,
                         onRequestPermissions = {
                             val toRequest = PermissionsHelper.missingPermissions(this@MainActivity)
+                            if (toRequest.isNotEmpty()) {
+                                permissionLauncher.launch(toRequest.toTypedArray())
+                            } else {
+                                permissionRefreshTick += 1
+                            }
+                        },
+                        onRequestOnboardingPermissions = {
+                            val toRequest = PermissionsHelper.missingOnboardingPermissions(this@MainActivity)
                             if (toRequest.isNotEmpty()) {
                                 permissionLauncher.launch(toRequest.toTypedArray())
                             } else {

@@ -1827,6 +1827,7 @@ class SyncEngineTest {
     private class InMemoryTargetRepo : TargetRepository {
         private val _targets = MutableStateFlow<List<Target>>(emptyList())
         override val targets: StateFlow<List<Target>> = _targets.asStateFlow()
+        override val targetsLoaded: StateFlow<Boolean> = MutableStateFlow(true).asStateFlow()
 
         override suspend fun getTarget(targetId: String): Target? =
             _targets.value.firstOrNull { it.id == targetId }

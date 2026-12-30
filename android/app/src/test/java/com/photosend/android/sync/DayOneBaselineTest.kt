@@ -794,6 +794,309 @@ class DayOneBaselineTest {
         }
     }
 
+    @Test
+    fun newOnlyWithSelectedFoldersNormalizesAndAtomicallyCommitsAllFolders() = runTest {
+        val server = MockWebServer()
+        val anyRequests = CopyOnWriteArrayList<String>()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                anyRequests.add("${request.method} ${request.path}")
+                return MockResponse().setResponseCode(500)
+            }
+        }
+        server.start()
+        val tempDir = Files.createTempDirectory("photosend-dayone-folders-").toFile()
+        try {
+            val baselineStore = FileLocalBaselineStore(File(tempDir, FileLocalBaselineStore.DEFAULT_DIR_NAME))
+            val targetRepo = InMemoryTargetRepo()
+            val tokenStore = InMemoryTokenStore()
+            targetRepo.upsertTarget(
+                Target(
+                    id = "t-multi",
+                    name = "Receiver",
+                    lanHost = "127.0.0.1",
+                    port = server.port,
+                    deviceId = "dev-multi",
+                    dayOneModeCompleted = false,
+                    selectedFolders = setOf("DCIM/Camera"),
+                    skipRawDng = true,
+                ),
+            )
+            tokenStore.saveToken("t-multi", "tok-multi")
+
+            val seenScans = CopyOnWriteArrayList<Pair<Set<String>, Boolean>>()
+            val scanner = object : MediaScanner {
+                override suspend fun scanIndex(
+                    selectedFolders: Set<String>,
+                    skipRawDng: Boolean,
+                ): List<MediaIndexEntry> {
+                    seenScans.add(selectedFolders to skipRawDng)
+                    return listOf(
+                        indexEntry("CAM_1.jpg", "DCIM/Camera", "content://cam/1", ByteArray(10), 1_700_000_001L),
+                        indexEntry("SHOT_1.png", "Pictures/Screenshots", "content://ss/1", ByteArray(20), 1_700_000_002L, mime = "image/png"),
+                    )
+                }
+
+                override suspend fun probeAndPair(
+                    entries: List<MediaIndexEntry>,
+                    selectedFolders: Set<String>,
+                    skipRawDng: Boolean,
+                ): List<MediaCandidate> {
+                    error("NEW_ONLY must not run Stage 2")
+                }
+
+                override suspend fun listFolders(): List<MediaFolderInfo> = emptyList()
+            }
+
+            val transport = HttpReceiverTransport()
+            val engine = SyncEngine(
+                targetRepository = targetRepo,
+                tokenStore = tokenStore,
+                checkpointStore = InMemoryCheckpointStore(),
+                mediaScanner = scanner,
+                motionPhotoProcessor = NoOpMotionPhotoProcessor,
+                transport = transport,
+                endpointResolver = DefaultEndpointResolver(transport),
+                deviceNameProvider = { "Pixel" },
+                localBaselineStore = baselineStore,
+            )
+
+            val result = engine.applyDayOneChoice(
+                targetId = "t-multi",
+                choice = DayOneChoice.NEW_ONLY,
+                selectedFolders = setOf("DCIM/Camera/", "/Pictures\\Screenshots/"),
+            )
+            assertTrue("Expected Success, got $result", result is SyncResult.Success)
+            assertEquals(listOf(setOf("DCIM/Camera", "Pictures/Screenshots") to false), seenScans)
+            assertTrue("Expected zero network requests, got $anyRequests", anyRequests.isEmpty())
+
+            val updated = targetRepo.getTarget("t-multi")!!
+            assertTrue(updated.dayOneModeCompleted)
+            assertTrue(updated.usesLocalBaseline)
+            assertEquals(setOf("DCIM/Camera", "Pictures/Screenshots"), updated.selectedFolders)
+            assertEquals(2, updated.baselineEntryCount)
+            assertNotNull(updated.lastSyncAt)
+            assertNull(updated.lastError)
+            assertEquals(2, baselineStore.load("t-multi")!!.size)
+        } finally {
+            server.shutdown()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun allExistingWithSelectedFoldersUpdatesFoldersAndSyncsSelected() = runTest {
+        val receiver = RecordingReceiver()
+        receiver.server.start()
+        try {
+            val targetRepo = InMemoryTargetRepo()
+            val tokenStore = InMemoryTokenStore()
+            targetRepo.upsertTarget(
+                Target(
+                    id = "t-all-folders",
+                    name = "R",
+                    lanHost = "127.0.0.1",
+                    port = receiver.server.port,
+                    deviceId = "dev-all-folders",
+                    dayOneModeCompleted = false,
+                    selectedFolders = setOf("DCIM/Camera"),
+                    lastError = "old error",
+                ),
+            )
+            tokenStore.saveToken("t-all-folders", "tok-all-folders")
+
+            val seenFolders = CopyOnWriteArrayList<Set<String>>()
+            val scanner = object : MediaScanner {
+                override suspend fun scanIndex(
+                    selectedFolders: Set<String>,
+                    skipRawDng: Boolean,
+                ): List<MediaIndexEntry> {
+                    seenFolders.add(selectedFolders)
+                    return emptyList()
+                }
+
+                override suspend fun probeAndPair(
+                    entries: List<MediaIndexEntry>,
+                    selectedFolders: Set<String>,
+                    skipRawDng: Boolean,
+                ): List<MediaCandidate> = emptyList()
+
+                override suspend fun scanCandidates(
+                    selectedFolders: Set<String>,
+                    skipRawDng: Boolean,
+                ): List<MediaCandidate> {
+                    seenFolders.add(selectedFolders)
+                    return listOf(
+                        MediaCandidate(
+                            primary = MediaFileRef(
+                                filename = "TRIP_1.jpg",
+                                mimeType = "image/jpeg",
+                                sizeBytes = 5L,
+                                relativeFolder = "Pictures/Trip",
+                                uriString = "content://trip/1",
+                                openInputStream = { ByteArrayInputStream("hello".toByteArray()) },
+                            ),
+                            mediaType = MediaType.PHOTO,
+                            takenAt = "2026-01-02T15:04:05Z",
+                            relativeFolder = "Pictures/Trip",
+                        ),
+                    )
+                }
+
+                override suspend fun listFolders(): List<MediaFolderInfo> = emptyList()
+            }
+
+            val transport = HttpReceiverTransport()
+            val engine = SyncEngine(
+                targetRepository = targetRepo,
+                tokenStore = tokenStore,
+                checkpointStore = InMemoryCheckpointStore(),
+                mediaScanner = scanner,
+                motionPhotoProcessor = NoOpMotionPhotoProcessor,
+                transport = transport,
+                endpointResolver = DefaultEndpointResolver(transport),
+                deviceNameProvider = { "Pixel" },
+            )
+
+            val result = engine.applyDayOneChoice(
+                targetId = "t-all-folders",
+                choice = DayOneChoice.ALL_EXISTING,
+                selectedFolders = setOf("DCIM/Camera", "/Pictures\\Trip/"),
+            )
+            assertTrue("Expected Success, got $result", result is SyncResult.Success)
+            assertEquals(listOf(setOf("DCIM/Camera", "Pictures/Trip")), seenFolders)
+            assertEquals(listOf("TRIP_1.jpg"), receiver.committedFilenames)
+
+            val updated = targetRepo.getTarget("t-all-folders")!!
+            assertTrue(updated.dayOneModeCompleted)
+            assertFalse(updated.usesLocalBaseline)
+            assertEquals(setOf("DCIM/Camera", "Pictures/Trip"), updated.selectedFolders)
+            assertNull(updated.lastError)
+        } finally {
+            receiver.server.shutdown()
+        }
+    }
+
+    @Test
+    fun applyDayOneChoiceRejectsEmptyOrBlankSelectedFoldersWithoutMutatingTargetOrBaseline() = runTest {
+        val tempDir = Files.createTempDirectory("photosend-empty-folders-").toFile()
+        try {
+            val baselineStore = FileLocalBaselineStore(File(tempDir, FileLocalBaselineStore.DEFAULT_DIR_NAME))
+            val targetRepo = InMemoryTargetRepo()
+            val initialTarget = Target(
+                id = "t-empty-sel",
+                name = "R",
+                lanHost = "127.0.0.1",
+                port = 47831,
+                deviceId = "d-empty",
+                dayOneModeCompleted = false,
+                selectedFolders = setOf("DCIM/Camera"),
+            )
+            targetRepo.upsertTarget(initialTarget)
+
+            val scanCalls = AtomicInteger(0)
+            val scanner = object : MediaScanner {
+                override suspend fun scanIndex(
+                    selectedFolders: Set<String>,
+                    skipRawDng: Boolean,
+                ): List<MediaIndexEntry> {
+                    scanCalls.incrementAndGet()
+                    return emptyList()
+                }
+
+                override suspend fun probeAndPair(
+                    entries: List<MediaIndexEntry>,
+                    selectedFolders: Set<String>,
+                    skipRawDng: Boolean,
+                ): List<MediaCandidate> = emptyList()
+
+                override suspend fun listFolders(): List<MediaFolderInfo> = emptyList()
+            }
+
+            val transport = HttpReceiverTransport()
+            val engine = SyncEngine(
+                targetRepository = targetRepo,
+                tokenStore = InMemoryTokenStore(),
+                checkpointStore = InMemoryCheckpointStore(),
+                mediaScanner = scanner,
+                motionPhotoProcessor = NoOpMotionPhotoProcessor,
+                transport = transport,
+                endpointResolver = DefaultEndpointResolver(transport),
+                deviceNameProvider = { "Pixel" },
+                localBaselineStore = baselineStore,
+            )
+
+            for (choice in listOf(DayOneChoice.NEW_ONLY, DayOneChoice.ALL_EXISTING)) {
+                for (invalid in listOf(emptySet(), setOf("   ", "/"))) {
+                    val result = engine.applyDayOneChoice("t-empty-sel", choice, invalid)
+                    assertTrue("Expected Failure for $choice / $invalid", result is SyncResult.Failure)
+                    assertEquals("请至少勾选 1 个同步目录", (result as SyncResult.Failure).message)
+                }
+            }
+
+            assertEquals(0, scanCalls.get())
+            assertNull(baselineStore.load("t-empty-sel"))
+            assertEquals(initialTarget, targetRepo.getTarget("t-empty-sel"))
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun newOnlyWithSelectedFoldersSaveFailureLeavesFoldersAndCompletionUnchanged() = runTest {
+        val failingStore = object : LocalBaselineStore {
+            override fun load(targetId: String): List<LocalBaselineEntry>? = null
+            override fun save(targetId: String, entries: List<LocalBaselineEntry>) {
+                throw IOException("disk full")
+            }
+            override fun delete(targetId: String) = Unit
+        }
+
+        val targetRepo = InMemoryTargetRepo()
+        targetRepo.upsertTarget(
+            Target(
+                id = "t-folder-save-fail",
+                name = "R",
+                lanHost = "127.0.0.1",
+                port = 47831,
+                deviceId = "d-fsf",
+                dayOneModeCompleted = false,
+                selectedFolders = setOf("DCIM/Camera"),
+            ),
+        )
+
+        val transport = HttpReceiverTransport()
+        val engine = SyncEngine(
+            targetRepository = targetRepo,
+            tokenStore = InMemoryTokenStore(),
+            checkpointStore = InMemoryCheckpointStore(),
+            mediaScanner = FakeMediaScanner(
+                indexEntries = listOf(
+                    indexEntry("IMG_1.jpg", "Pictures/Trip", "content://trip/1", ByteArray(10), 1_700_000_000L),
+                ),
+            ),
+            motionPhotoProcessor = NoOpMotionPhotoProcessor,
+            transport = transport,
+            endpointResolver = DefaultEndpointResolver(transport),
+            deviceNameProvider = { "Pixel" },
+            localBaselineStore = failingStore,
+        )
+
+        val result = engine.applyDayOneChoice(
+            targetId = "t-folder-save-fail",
+            choice = DayOneChoice.NEW_ONLY,
+            selectedFolders = setOf("DCIM/Camera", "Pictures/Trip"),
+        )
+        assertTrue(result is SyncResult.Failure)
+
+        val target = targetRepo.getTarget("t-folder-save-fail")!!
+        assertFalse(target.dayOneModeCompleted)
+        assertFalse(target.usesLocalBaseline)
+        assertEquals(0, target.baselineEntryCount)
+        assertEquals(setOf("DCIM/Camera"), target.selectedFolders)
+        assertNotNull(target.lastError)
+    }
+
     private fun indexEntry(
         filename: String,
         folder: String,
@@ -909,6 +1212,7 @@ class DayOneBaselineTest {
     private class InMemoryTargetRepo : TargetRepository {
         private val _targets = MutableStateFlow<List<Target>>(emptyList())
         override val targets: StateFlow<List<Target>> = _targets.asStateFlow()
+        override val targetsLoaded: StateFlow<Boolean> = MutableStateFlow(true).asStateFlow()
 
         override suspend fun getTarget(targetId: String): Target? =
             _targets.value.firstOrNull { it.id == targetId }

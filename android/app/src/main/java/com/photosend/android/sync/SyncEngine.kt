@@ -193,7 +193,11 @@ class SyncEngine(
         }
     }
 
-    override suspend fun applyDayOneChoice(targetId: String, choice: DayOneChoice): SyncResult {
+    override suspend fun applyDayOneChoice(
+        targetId: String,
+        choice: DayOneChoice,
+        selectedFolders: Set<String>?,
+    ): SyncResult {
         val mutex = mutexFor(targetId)
         if (!mutex.tryLock()) {
             return SyncResult.Failure("Sync already in progress for target")
@@ -201,11 +205,27 @@ class SyncEngine(
         return try {
             val target = targetRepository.getTarget(targetId)
                 ?: return SyncResult.Failure("Target not found")
+            val effectiveFolders = if (selectedFolders != null) {
+                val normalized = selectedFolders
+                    .map(MediaPairingEngine::normalizeRelativeFolder)
+                    .filter { it.isNotEmpty() }
+                    .toSet()
+                if (normalized.isEmpty()) {
+                    return SyncResult.Failure("请至少勾选 1 个同步目录")
+                }
+                normalized
+            } else {
+                target.selectedFolders
+            }
             when (choice) {
-                DayOneChoice.NEW_ONLY -> applyNewOnlyBaselineLocked(target)
+                DayOneChoice.NEW_ONLY -> applyNewOnlyBaselineLocked(target, effectiveFolders)
                 DayOneChoice.ALL_EXISTING -> {
                     targetRepository.updateTarget(targetId) {
-                        it.copy(dayOneModeCompleted = true, lastError = null)
+                        it.copy(
+                            selectedFolders = effectiveFolders,
+                            dayOneModeCompleted = true,
+                            lastError = null,
+                        )
                     }
                     syncTargetLocked(targetId)
                 }
@@ -296,12 +316,15 @@ class SyncEngine(
         }
     }
 
-    private suspend fun applyNewOnlyBaselineLocked(target: Target): SyncResult {
+    private suspend fun applyNewOnlyBaselineLocked(
+        target: Target,
+        effectiveFolders: Set<String>,
+    ): SyncResult {
         val targetId = target.id
         return try {
             setProgress(targetId, SyncPhase.SCANNING, message = "Scanning selected folders")
             // Snapshot ignores skipRawDng so existing .dng files never flood if the toggle changes later.
-            val indexEntries = mediaScanner.scanIndex(target.selectedFolders, skipRawDng = false)
+            val indexEntries = mediaScanner.scanIndex(effectiveFolders, skipRawDng = false)
             val baselineEntries = toUniqueBaselineEntries(indexEntries)
 
             setProgress(
@@ -317,6 +340,7 @@ class SyncEngine(
             val completedAt = formatNowRfc3339()
             targetRepository.updateTarget(targetId) {
                 it.copy(
+                    selectedFolders = effectiveFolders,
                     dayOneModeCompleted = true,
                     usesLocalBaseline = true,
                     baselineEntryCount = baselineEntries.size,
