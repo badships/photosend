@@ -7,7 +7,7 @@ Thumbs.db
 *.swo
 
 # Go / MyGo
-/dist/
+dist/
 /build/
 .mygo/
 *.exe
@@ -45,7 +45,11 @@ captures/
 *.sqlite-wal
 *.sqlite-shm
 *.db
+*.p12
 *.jks
 *.keystore
+*.mobileprovision
+keystore.properties
+*.env
 .env
 .env.*
