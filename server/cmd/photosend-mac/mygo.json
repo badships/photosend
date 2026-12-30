@@ -1,7 +1,7 @@
 {
   "name": "PhotoSend",
-  "identifier": "io.photosend.receiver",
-  "version": "0.1.0",
+  "identifier": "com.badships.photosend",
+  "version": "0.2.0",
   "macos": {
     "entitlements": "entitlements.plist",
     "infoPlist": {

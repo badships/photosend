@@ -10,6 +10,7 @@ import (
 	"github.com/badships/photosend/server/internal/core"
 	"github.com/badships/photosend/server/internal/protocol"
 	"github.com/badships/photosend/server/internal/store"
+	"github.com/badships/photosend/server/internal/updater"
 	"github.com/badships/photosend/server/native/applephotos"
 	"github.com/egoist/mygo/ui"
 )
@@ -21,6 +22,16 @@ const (
 	onboardingStepPair        = 2
 
 	defaultTempFallbackMessage = "Apple 照片当前不可用，已暂用本地文件夹接收（不会覆写您的默认偏好）"
+	updateRetryCooldown        = 10 * time.Minute
+)
+
+type updateStatusKind int
+
+const (
+	updateStatusNone updateStatusKind = iota
+	updateStatusAvailable
+	updateStatusUpToDate
+	updateStatusError
 )
 
 type panelRoute int
@@ -58,6 +69,9 @@ type receiverBackend interface {
 	CheckPhotosAuthorization(ctx context.Context) (applephotos.AuthorizationStatus, error)
 	RequestPhotosAuthorization(ctx context.Context) (applephotos.AuthorizationStatus, error)
 	OpenInFinder(path string) error
+	DetectHosts(ctx context.Context) (lanHost, tailscaleHost string)
+	CheckForUpdate(ctx context.Context, currentVersion string) (updater.Result, error)
+	OpenExternalURL(rawURL string) error
 	Subscribe(fn func(core.Event)) func()
 
 	SaveConfig(cfg persistedConfig) error
@@ -74,12 +88,19 @@ type stateSnapshot struct {
 }
 
 type panelModel struct {
-	backend     receiverBackend
+	backend receiverBackend
+
+	hostMu      sync.Mutex
 	detectedLAN string
+	detectedTS  string
 
 	// runAsync runs blocking work off the main thread in production and can be
 	// overridden to run synchronously in deterministic unit tests.
 	runAsync func(fn func())
+
+	// nowFn returns the current time for update throttling and can be
+	// overridden in deterministic unit tests.
+	nowFn func() time.Time
 
 	cfgMu sync.Mutex
 	cfg   persistedConfig
@@ -87,11 +108,18 @@ type panelModel struct {
 	genMu      sync.Mutex
 	refreshGen uint64
 	authGen    uint64
+	detectGen  uint64
+	updateGen  uint64
+
+	updateMu           sync.Mutex
+	autoUpdateInFlight bool
+	lastAutoAttemptAt  time.Time
 
 	// UI signals (read/written on main thread only).
-	route               *ui.Signal[panelRoute]
-	onboardingStep      *ui.Signal[int]
-	advancedNetExpanded *ui.Signal[bool]
+	route                       *ui.Signal[panelRoute]
+	onboardingStep              *ui.Signal[int]
+	advancedNetExpanded         *ui.Signal[bool]
+	settingsAdvancedNetExpanded *ui.Signal[bool]
 
 	preferredDest     *ui.Signal[protocol.DestinationKind]
 	activeDest        *ui.Signal[protocol.DestinationKind]
@@ -104,21 +132,30 @@ type panelModel struct {
 	photosAuthErr     *ui.Signal[string]
 	photosAuthLoading *ui.Signal[bool]
 
-	todayCount         *ui.Signal[int]
-	localFolderPath    *ui.Signal[string]
-	deviceSubdirs      *ui.Signal[bool]
-	lanHostDraft       *ui.Signal[string]
-	tailscaleHostDraft *ui.Signal[string]
-	effectiveLANHost   *ui.Signal[string]
-	pairingJSON        *ui.Signal[string]
-	qrImage            *ui.Signal[ui.ImageSource]
-	devices            *ui.Signal[[]store.Device]
-	records            *ui.Signal[[]store.SyncRecord]
-	retryingID         *ui.Signal[string]
-	dismissingID       *ui.Signal[string]
-	errorMsg           *ui.Signal[string]
-	noticeMsg          *ui.Signal[string]
-	openAtLogin        *ui.Signal[bool]
+	todayCount             *ui.Signal[int]
+	localFolderPath        *ui.Signal[string]
+	deviceSubdirs          *ui.Signal[bool]
+	lanHostDraft           *ui.Signal[string]
+	tailscaleHostDraft     *ui.Signal[string]
+	effectiveLANHost       *ui.Signal[string]
+	effectiveTailscaleHost *ui.Signal[string]
+	pairingJSON            *ui.Signal[string]
+	qrImage                *ui.Signal[ui.ImageSource]
+	devices                *ui.Signal[[]store.Device]
+	records                *ui.Signal[[]store.SyncRecord]
+	retryingID             *ui.Signal[string]
+	dismissingID           *ui.Signal[string]
+	errorMsg               *ui.Signal[string]
+	noticeMsg              *ui.Signal[string]
+	openAtLogin            *ui.Signal[bool]
+
+	updateAvailable     *ui.Signal[bool]
+	updateLatestVersion *ui.Signal[string]
+	updateReleaseURL    *ui.Signal[string]
+	updateSummary       *ui.Signal[string]
+	updateChecking      *ui.Signal[bool]
+	updateStatusKind    *ui.Signal[updateStatusKind]
+	updateStatusMsg     *ui.Signal[string]
 }
 
 func newPanelModel(backend receiverBackend, cfg persistedConfig, detectedLAN, initDestErr string) *panelModel {
@@ -135,37 +172,47 @@ func newPanelModel(backend receiverBackend, cfg persistedConfig, detectedLAN, in
 	}
 
 	m := &panelModel{
-		backend:             backend,
-		detectedLAN:         detectedLAN,
-		runAsync:            func(fn func()) { go fn() },
-		cfg:                 cfg,
-		route:               ui.NewSignal(routeHome),
-		onboardingStep:      ui.NewSignal(onboardingStepDestination),
-		advancedNetExpanded: ui.NewSignal(false),
-		preferredDest:       ui.NewSignal(cfg.Destination),
-		activeDest:          ui.NewSignal(activeDest),
-		fallbackReason:      ui.NewSignal(initDestErr),
-		destEditMode:        ui.NewSignal(destEditNone),
-		pendingFolderPath:   ui.NewSignal(resolveFolderDraft(cfg.LocalFolderPath)),
-		destActionErr:       ui.NewSignal(""),
-		photosAuthStatus:    ui.NewSignal[applephotos.AuthorizationStatus](""),
-		photosAuthErr:       ui.NewSignal(""),
-		photosAuthLoading:   ui.NewSignal(false),
-		todayCount:          ui.NewSignal(0),
-		localFolderPath:     ui.NewSignal(cfg.LocalFolderPath),
-		deviceSubdirs:       ui.NewSignal(cfg.DeviceSubdirs),
-		lanHostDraft:        ui.NewSignal(cfg.LANHost),
-		tailscaleHostDraft:  ui.NewSignal(cfg.TailscaleHost),
-		effectiveLANHost:    ui.NewSignal(effectiveLAN),
-		pairingJSON:         ui.NewSignal(""),
-		qrImage:             ui.NewSignal[ui.ImageSource](nil),
-		devices:             ui.NewSignalFunc([]store.Device{}, equalDeviceSlices),
-		records:             ui.NewSignalFunc([]store.SyncRecord{}, equalRecordSlices),
-		retryingID:          ui.NewSignal(""),
-		dismissingID:        ui.NewSignal(""),
-		errorMsg:            ui.NewSignal(""),
-		noticeMsg:           ui.NewSignal(""),
-		openAtLogin:         ui.NewSignal(false),
+		backend:                     backend,
+		detectedLAN:                 detectedLAN,
+		runAsync:                    func(fn func()) { go fn() },
+		nowFn:                       time.Now,
+		cfg:                         cfg,
+		route:                       ui.NewSignal(routeHome),
+		onboardingStep:              ui.NewSignal(onboardingStepDestination),
+		advancedNetExpanded:         ui.NewSignal(false),
+		settingsAdvancedNetExpanded: ui.NewSignal(false),
+		preferredDest:               ui.NewSignal(cfg.Destination),
+		activeDest:                  ui.NewSignal(activeDest),
+		fallbackReason:              ui.NewSignal(initDestErr),
+		destEditMode:                ui.NewSignal(destEditNone),
+		pendingFolderPath:           ui.NewSignal(resolveFolderDraft(cfg.LocalFolderPath)),
+		destActionErr:               ui.NewSignal(""),
+		photosAuthStatus:            ui.NewSignal[applephotos.AuthorizationStatus](""),
+		photosAuthErr:               ui.NewSignal(""),
+		photosAuthLoading:           ui.NewSignal(false),
+		todayCount:                  ui.NewSignal(0),
+		localFolderPath:             ui.NewSignal(cfg.LocalFolderPath),
+		deviceSubdirs:               ui.NewSignal(cfg.DeviceSubdirs),
+		lanHostDraft:                ui.NewSignal(cfg.LANHost),
+		tailscaleHostDraft:          ui.NewSignal(cfg.TailscaleHost),
+		effectiveLANHost:            ui.NewSignal(effectiveLAN),
+		effectiveTailscaleHost:      ui.NewSignal(cfg.TailscaleHost),
+		pairingJSON:                 ui.NewSignal(""),
+		qrImage:                     ui.NewSignal[ui.ImageSource](nil),
+		devices:                     ui.NewSignalFunc([]store.Device{}, equalDeviceSlices),
+		records:                     ui.NewSignalFunc([]store.SyncRecord{}, equalRecordSlices),
+		retryingID:                  ui.NewSignal(""),
+		dismissingID:                ui.NewSignal(""),
+		errorMsg:                    ui.NewSignal(""),
+		noticeMsg:                   ui.NewSignal(""),
+		openAtLogin:                 ui.NewSignal(false),
+		updateAvailable:             ui.NewSignal(false),
+		updateLatestVersion:         ui.NewSignal(""),
+		updateReleaseURL:            ui.NewSignal(""),
+		updateSummary:               ui.NewSignal(""),
+		updateChecking:              ui.NewSignal(false),
+		updateStatusKind:            ui.NewSignal(updateStatusNone),
+		updateStatusMsg:             ui.NewSignal(""),
 	}
 	m.rebuildPairingQRSync()
 	return m
@@ -340,6 +387,63 @@ func (m *panelModel) isLatestAuthGen(gen uint64) bool {
 	return gen == latest
 }
 
+func (m *panelModel) nextDetectGen() uint64 {
+	m.genMu.Lock()
+	m.detectGen++
+	gen := m.detectGen
+	m.genMu.Unlock()
+	return gen
+}
+
+func (m *panelModel) isLatestDetectGen(gen uint64) bool {
+	m.genMu.Lock()
+	latest := m.detectGen
+	m.genMu.Unlock()
+	return gen == latest
+}
+
+func (m *panelModel) nextUpdateGen() uint64 {
+	m.genMu.Lock()
+	m.updateGen++
+	gen := m.updateGen
+	m.genMu.Unlock()
+	return gen
+}
+
+func (m *panelModel) isLatestUpdateGen(gen uint64) bool {
+	m.genMu.Lock()
+	latest := m.updateGen
+	m.genMu.Unlock()
+	return gen == latest
+}
+
+func (m *panelModel) snapshotDetectedHosts() (lan, ts string) {
+	m.hostMu.Lock()
+	lan = m.detectedLAN
+	ts = m.detectedTS
+	m.hostMu.Unlock()
+	return lan, ts
+}
+
+func (m *panelModel) setDetectedHosts(lan, ts string) {
+	lan = strings.TrimSpace(lan)
+	if lan == "" {
+		lan = defaultFallbackLANHost
+	}
+	ts = strings.TrimSpace(ts)
+	m.hostMu.Lock()
+	m.detectedLAN = lan
+	m.detectedTS = ts
+	m.hostMu.Unlock()
+}
+
+func (m *panelModel) now() time.Time {
+	if m.nowFn != nil {
+		return m.nowFn()
+	}
+	return time.Now()
+}
+
 // isTempFallback reports whether runtime active destination is local_folder
 // while the user's persisted preference remains apple_photos. Read inside reactive closures.
 func (m *panelModel) isTempFallback() bool {
@@ -355,10 +459,13 @@ func (m *panelModel) tempFallbackText() string {
 }
 
 // attach binds the model to the active UI context, loads initial state,
-// checks Photos authorization, and subscribes to receiver engine events.
+// checks Photos authorization, refreshes detected network hosts, triggers
+// a rate-limited silent update check, and subscribes to receiver engine events.
 func (m *panelModel) attach(c *ui.Context) {
 	m.refresh(c, false)
 	m.checkPhotosAuth(c)
+	m.detectHostsAsync(c)
+	m.maybeAutoCheckUpdate(c)
 
 	unsub := m.backend.Subscribe(func(ev core.Event) {
 		c.Post(func() {
@@ -417,6 +524,7 @@ func (m *panelModel) refresh(c *ui.Context, pairedEvent bool) {
 				m.destEditMode.Set(destEditNone)
 				m.destActionErr.Set("")
 				m.advancedNetExpanded.Set(false)
+				m.settingsAdvancedNetExpanded.Set(false)
 				m.errorMsg.Set("")
 				m.showNotice(c, "配对成功")
 			} else if route == routeHome && prevCount == 0 && newCount > 0 {
@@ -485,13 +593,35 @@ func (m *panelModel) requestPhotosAuth(c *ui.Context) {
 	})
 }
 
+func (m *panelModel) detectHostsAsync(c *ui.Context) {
+	gen := m.nextDetectGen()
+	m.runAsync(func() {
+		lan, ts := m.backend.DetectHosts(context.Background())
+		c.Post(func() {
+			if !m.isLatestDetectGen(gen) {
+				return
+			}
+			m.setDetectedHosts(lan, ts)
+			m.rebuildPairingQRSync()
+		})
+	})
+}
+
 func (m *panelModel) rebuildPairingQRSync() {
 	cfg := m.snapshotConfig()
-	lan := cfg.LANHost
+	detLAN, detTS := m.snapshotDetectedHosts()
+	lan := strings.TrimSpace(cfg.LANHost)
 	if lan == "" {
-		lan = m.detectedLAN
+		lan = strings.TrimSpace(detLAN)
 	}
-	payload, err := m.backend.PairingPayload(lan, cfg.TailscaleHost, m.backend.ListenPort())
+	if lan == "" {
+		lan = defaultFallbackLANHost
+	}
+	ts := strings.TrimSpace(cfg.TailscaleHost)
+	if ts == "" {
+		ts = strings.TrimSpace(detTS)
+	}
+	payload, err := m.backend.PairingPayload(lan, ts, m.backend.ListenPort())
 	if err != nil {
 		m.setError("生成配对信息失败：" + err.Error())
 		return
@@ -507,20 +637,24 @@ func (m *panelModel) rebuildPairingQRSync() {
 		return
 	}
 	m.effectiveLANHost.Set(lan)
+	m.effectiveTailscaleHost.Set(ts)
 	m.pairingJSON.Set(string(encoded))
 	m.qrImage.Set(img)
 }
 
-func (m *panelModel) openPairDevice() {
+func (m *panelModel) openPairDevice(c *ui.Context) {
 	m.destEditMode.Set(destEditNone)
 	m.destActionErr.Set("")
 	m.advancedNetExpanded.Set(false)
 	m.route.Set(routePairDevice)
+	m.rebuildPairingQRSync()
+	m.detectHostsAsync(c)
 }
 
 func (m *panelModel) openSettings() {
 	m.destEditMode.Set(destEditNone)
 	m.destActionErr.Set("")
+	m.settingsAdvancedNetExpanded.Set(false)
 	m.route.Set(routeSettings)
 }
 
@@ -528,6 +662,7 @@ func (m *panelModel) goHome(c *ui.Context) {
 	m.destEditMode.Set(destEditNone)
 	m.destActionErr.Set("")
 	m.advancedNetExpanded.Set(false)
+	m.settingsAdvancedNetExpanded.Set(false)
 	m.route.Set(routeHome)
 	if len(m.devices.Peek()) == 0 {
 		m.onboardingStep.Set(onboardingStepDestination)
@@ -544,6 +679,8 @@ func (m *panelModel) goOnboardingStep(c *ui.Context, step int) {
 	}
 	if step == onboardingStepPair {
 		m.advancedNetExpanded.Set(false)
+		m.rebuildPairingQRSync()
+		m.detectHostsAsync(c)
 	}
 }
 
@@ -763,6 +900,187 @@ func (m *panelModel) applyHosts(c *ui.Context) {
 	m.errorMsg.Set("")
 	m.rebuildPairingQRSync()
 	m.showNotice(c, "已更新配对地址")
+}
+
+func (m *panelModel) resetHostsToAuto(c *ui.Context) {
+	cfg := m.snapshotConfig()
+	cfg.LANHost = ""
+	cfg.TailscaleHost = ""
+	if err := m.backend.SaveConfig(cfg); err != nil {
+		m.setError("保存地址配置失败：" + err.Error())
+		return
+	}
+	m.setConfig(cfg)
+	m.lanHostDraft.Set("")
+	m.tailscaleHostDraft.Set("")
+	m.errorMsg.Set("")
+	m.rebuildPairingQRSync()
+	m.detectHostsAsync(c)
+	m.showNotice(c, "已恢复自动探测地址")
+}
+
+func (m *panelModel) maybeAutoCheckUpdate(c *ui.Context) {
+	if m.updateChecking.Peek() {
+		return
+	}
+	now := m.now()
+	cfg := m.snapshotConfig()
+
+	m.updateMu.Lock()
+	if m.autoUpdateInFlight {
+		m.updateMu.Unlock()
+		return
+	}
+	if !m.lastAutoAttemptAt.IsZero() {
+		sinceAttempt := now.Sub(m.lastAutoAttemptAt)
+		if sinceAttempt >= 0 && sinceAttempt < updateRetryCooldown {
+			m.updateMu.Unlock()
+			return
+		}
+	}
+	if cfg.LastUpdateCheckAt != "" {
+		if lastCheck, err := time.Parse(time.RFC3339, cfg.LastUpdateCheckAt); err == nil {
+			elapsed := now.Sub(lastCheck)
+			if elapsed >= 0 && elapsed < updater.CheckInterval {
+				m.updateMu.Unlock()
+				return
+			}
+		}
+	}
+	m.autoUpdateInFlight = true
+	m.lastAutoAttemptAt = now
+	m.updateMu.Unlock()
+
+	gen := m.nextUpdateGen()
+	checkedAt := now.UTC().Format(time.RFC3339)
+	m.runAsync(func() {
+		defer func() {
+			m.updateMu.Lock()
+			m.autoUpdateInFlight = false
+			m.updateMu.Unlock()
+		}()
+		res, err := m.backend.CheckForUpdate(context.Background(), appVersion)
+		c.Post(func() {
+			if !m.isLatestUpdateGen(gen) {
+				return
+			}
+			// Auto-check failures remain completely silent.
+			if err != nil {
+				return
+			}
+			m.persistLastUpdateCheckAt(checkedAt)
+			m.applyUpdateResult(res, false)
+		})
+	})
+}
+
+func (m *panelModel) checkForUpdateManual(c *ui.Context) {
+	if m.updateChecking.Peek() {
+		return
+	}
+	m.updateChecking.Set(true)
+	m.updateStatusKind.Set(updateStatusNone)
+	m.updateStatusMsg.Set("")
+
+	gen := m.nextUpdateGen()
+	checkedAt := m.now().UTC().Format(time.RFC3339)
+	m.runAsync(func() {
+		res, err := m.backend.CheckForUpdate(context.Background(), appVersion)
+		c.Post(func() {
+			if !m.isLatestUpdateGen(gen) {
+				m.updateChecking.Set(false)
+				return
+			}
+			m.updateChecking.Set(false)
+			if err != nil {
+				m.updateStatusKind.Set(updateStatusError)
+				m.updateStatusMsg.Set("检查更新失败：" + err.Error())
+				return
+			}
+			m.persistLastUpdateCheckAt(checkedAt)
+			m.applyUpdateResult(res, true)
+		})
+	})
+}
+
+func (m *panelModel) persistLastUpdateCheckAt(rfc3339 string) {
+	cfg := m.snapshotConfig()
+	cfg.LastUpdateCheckAt = rfc3339
+	if err := m.backend.SaveConfig(cfg); err != nil {
+		return
+	}
+	m.setConfig(cfg)
+}
+
+func (m *panelModel) applyUpdateResult(res updater.Result, manual bool) {
+	if !res.HasUpdate {
+		m.updateAvailable.Set(false)
+		m.updateLatestVersion.Set("")
+		m.updateReleaseURL.Set("")
+		m.updateSummary.Set("")
+		if manual {
+			m.updateStatusKind.Set(updateStatusUpToDate)
+			m.updateStatusMsg.Set("当前已是最新版本")
+		}
+		return
+	}
+
+	normLatest := updater.NormalizeVersion(res.LatestVersion)
+	releaseURL := updater.SanitizeReleaseURL(res.ReleaseURL)
+	summary := strings.TrimSpace(res.Summary)
+	cfg := m.snapshotConfig()
+	dismissed := updater.NormalizeVersion(cfg.DismissedUpdateVersion)
+
+	m.updateLatestVersion.Set(normLatest)
+	m.updateReleaseURL.Set(releaseURL)
+	m.updateSummary.Set(summary)
+
+	// Manual checks always surface the update banner even if previously dismissed.
+	if manual || normLatest != dismissed {
+		m.updateAvailable.Set(true)
+		m.updateStatusKind.Set(updateStatusAvailable)
+		m.updateStatusMsg.Set("发现新版本 v" + normLatest)
+	} else {
+		m.updateAvailable.Set(false)
+	}
+}
+
+func (m *panelModel) dismissUpdate() {
+	normLatest := updater.NormalizeVersion(m.updateLatestVersion.Peek())
+	if normLatest == "" {
+		m.updateAvailable.Set(false)
+		return
+	}
+	cfg := m.snapshotConfig()
+	cfg.DismissedUpdateVersion = normLatest
+	if err := m.backend.SaveConfig(cfg); err != nil {
+		m.setError("保存更新偏好失败：" + err.Error())
+		return
+	}
+	m.setConfig(cfg)
+	m.updateAvailable.Set(false)
+	if m.updateStatusKind.Peek() == updateStatusAvailable {
+		m.updateStatusKind.Set(updateStatusNone)
+		m.updateStatusMsg.Set("")
+	}
+	m.errorMsg.Set("")
+}
+
+func (m *panelModel) openUpdateDownload(c *ui.Context) {
+	rawURL := strings.TrimSpace(m.updateReleaseURL.Peek())
+	validated, err := updater.ValidateReleaseURL(rawURL)
+	if err != nil {
+		m.setError("下载链接无效，已阻止打开")
+		return
+	}
+	m.runAsync(func() {
+		err := m.backend.OpenExternalURL(validated)
+		if err != nil {
+			c.Post(func() {
+				m.setError("打开下载页面失败：" + err.Error())
+			})
+		}
+	})
 }
 
 func (m *panelModel) rotatePairingToken(c *ui.Context) {

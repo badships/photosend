@@ -19,6 +19,7 @@ import (
 	"github.com/badships/photosend/server/internal/sink"
 	"github.com/badships/photosend/server/internal/staging"
 	"github.com/badships/photosend/server/internal/store"
+	"github.com/badships/photosend/server/internal/updater"
 	"github.com/badships/photosend/server/native/applephotos"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -34,6 +35,7 @@ type liveBackend struct {
 	engine     *core.Engine
 	listenAddr string
 	listenPort int
+	updater    *updater.Checker
 	parentWin  func() *mygo.Window
 	quitFn     func()
 }
@@ -100,6 +102,26 @@ func (b *liveBackend) RequestPhotosAuthorization(ctx context.Context) (applephot
 
 func (b *liveBackend) OpenInFinder(path string) error {
 	return openInFinder(path)
+}
+
+func (b *liveBackend) DetectHosts(ctx context.Context) (string, string) {
+	return detectLANHost(), detectTailscaleHost(ctx)
+}
+
+func (b *liveBackend) CheckForUpdate(ctx context.Context, currentVersion string) (updater.Result, error) {
+	checker := b.updater
+	if checker == nil {
+		checker = updater.NewChecker()
+	}
+	return checker.Check(ctx, currentVersion)
+}
+
+func (b *liveBackend) OpenExternalURL(rawURL string) error {
+	validated, err := updater.ValidateReleaseURL(rawURL)
+	if err != nil {
+		return err
+	}
+	return mygo.Shell.OpenExternal(validated)
 }
 
 func (b *liveBackend) Subscribe(fn func(core.Event)) func() {
@@ -263,6 +285,7 @@ func startReceiverApp(opts launchOptions) (*receiverApp, error) {
 		engine:     engine,
 		listenAddr: listenDisplay,
 		listenPort: tcpAddr.Port,
+		updater:    updater.NewChecker(),
 		parentWin: func() *mygo.Window {
 			return app.currentPanel()
 		},
