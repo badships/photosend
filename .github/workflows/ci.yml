@@ -14,8 +14,93 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    name: Detect Changes
+    runs-on: ubuntu-latest
+    outputs:
+      run_server: ${{ steps.filter.outputs.run_server }}
+      run_android: ${{ steps.filter.outputs.run_android }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine affected components
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" != "pull_request" ]; then
+            echo "run_server=true" >> "$GITHUB_OUTPUT"
+            echo "run_android=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ -z "${BASE_SHA}" ] || [ -z "${HEAD_SHA}" ]; then
+            echo "Missing PR base/head SHA; conservatively running all jobs."
+            echo "run_server=true" >> "$GITHUB_OUTPUT"
+            echo "run_android=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if ! changed_files="$(git diff --name-only "${BASE_SHA}...${HEAD_SHA}")"; then
+            echo "git diff failed; conservatively running all jobs."
+            echo "run_server=true" >> "$GITHUB_OUTPUT"
+            echo "run_android=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          run_server=false
+          run_android=false
+
+          if printf '%s\n' "${changed_files}" | grep -Eq '^(server/|scripts/.*macos.*\.sh$|\.github/workflows/)'; then
+            run_server=true
+          fi
+          if printf '%s\n' "${changed_files}" | grep -Eq '^(android/|scripts/.*android.*\.sh$|\.github/workflows/)'; then
+            run_android=true
+          fi
+
+          echo "run_server=${run_server}" >> "$GITHUB_OUTPUT"
+          echo "run_android=${run_android}" >> "$GITHUB_OUTPUT"
+          echo "Detected run_server=${run_server}, run_android=${run_android}"
+
+  hygiene:
+    name: Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check workflow runner and secret hygiene
+        run: |
+          set -euo pipefail
+          if grep -En 'self[-]hosted|secrets[.]' .github/workflows/*.yml; then
+            echo "ERROR: Forbidden runner or secret reference detected in workflow files." >&2
+            exit 1
+          fi
+
+      - name: Check shell script syntax
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          scripts=(scripts/*.sh)
+          if [ "${#scripts[@]}" -eq 0 ]; then
+            echo "No scripts/*.sh files found."
+            exit 0
+          fi
+          for script in "${scripts[@]}"; do
+            echo "Checking ${script}"
+            bash -n "${script}"
+          done
+
   server-linux:
     name: Server (Linux)
+    needs: changes
+    if: needs.changes.outputs.run_server == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -64,6 +149,8 @@ jobs:
 
   server-macos:
     name: Server (macOS)
+    needs: changes
+    if: needs.changes.outputs.run_server == 'true'
     runs-on: macos-latest
     steps:
       - name: Checkout repository
@@ -131,6 +218,8 @@ jobs:
 
   android:
     name: Android
+    needs: changes
+    if: needs.changes.outputs.run_android == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -152,7 +241,7 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Run Android unit tests and assemble debug APK
+      - name: Run Android checks and build both flavors
         if: steps.check.outputs.has_gradlew == 'true'
         working-directory: android
-        run: ./gradlew testDebugUnitTest assembleDebug
+        run: ./gradlew testDirectDebugUnitTest testPlayDebugUnitTest verifyPlayManifestNoInstallPackages assembleDirectDebug assemblePlayDebug assembleDirectRelease assemblePlayRelease bundlePlayRelease

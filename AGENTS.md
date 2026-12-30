@@ -68,8 +68,16 @@ cd server/native/applephotos/swift && swift test
 ### Android Sender (when `android/gradlew` exists)
 
 ```sh
-cd android && ./gradlew testDebugUnitTest assembleDebug
+cd android && ./gradlew testDirectDebugUnitTest testPlayDebugUnitTest verifyPlayManifestNoInstallPackages assembleDirectDebug assemblePlayDebug assembleDirectRelease assemblePlayRelease bundlePlayRelease
 ```
+
+To package local release artifacts (direct APK, Play AAB, and SHA-256 checksums) into `dist/`:
+
+```sh
+bash scripts/release-android.sh
+```
+
+> Note: Set all four signing environment variables (`ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`) for a signed release, or leave all four unset for an unsigned verification build. Partial or blank values fail immediately.
 
 ## Public Repository CI Discipline
 
@@ -92,4 +100,4 @@ Do **not** implement or introduce any of the following in this repository:
 - User accounts, cloud storage, cloud relay servers, billing/monetization code, or third-party cloud/photo APIs (such as OneDrive, Google Drive, Dropbox, or Immich APIs).
 - Aggressive OEM background keep-alive workarounds on mobile senders.
 - Ledger viewer, single-item un-delete, or manual "regret re-upload" UI (receiver deletion is permanent by design).
-- A `LICENSE` file or licensing/distribution stance statements unless explicitly instructed by repository maintainers.
+- Changing or replacing the repository's MIT `LICENSE` file or introducing incompatible licensing/distribution terms without explicit instruction from repository maintainers.

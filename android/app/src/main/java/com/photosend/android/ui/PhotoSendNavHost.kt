@@ -176,18 +176,34 @@ private fun HomeRoute(
 ) {
     val targets by viewModel.targets.collectAsState()
     val progressByTarget by viewModel.progressByTarget.collectAsState()
+    val updateState by viewModel.updateState.collectAsState()
+
+    val onDownloadAndInstallUpdate = remember(viewModel) {
+        { viewModel.downloadAndInstallUpdate() }
+    }
+    val onDismissUpdate = remember(viewModel) {
+        { viewModel.dismissAvailableUpdate() }
+    }
+    val onOpenInstallPermissionSettings = remember(viewModel) {
+        { viewModel.openInstallPermissionSettings() }
+    }
 
     HomeScreen(
         targets = targets,
         progressByTarget = progressByTarget,
         missingPermissions = missingPermissions,
         hasCoreMediaPermissions = hasCoreMediaPermissions,
+        supportsInAppSelfUpdate = viewModel.supportsInAppSelfUpdate,
+        updateState = updateState,
         onRequestPermissions = onRequestPermissions,
         onAddTarget = onAddTarget,
         onSyncTarget = { targetId -> viewModel.syncTarget(targetId) },
         onSyncAllEligible = { viewModel.syncAllEligible() },
         onOpenSettings = onOpenSettings,
         onDeleteTarget = { targetId -> viewModel.deleteTarget(targetId) },
+        onDownloadAndInstallUpdate = onDownloadAndInstallUpdate,
+        onDismissUpdate = onDismissUpdate,
+        onOpenInstallPermissionSettings = onOpenInstallPermissionSettings,
     )
 }
 
@@ -219,6 +235,7 @@ private fun TargetSettingsRoute(
         viewModel.targetFlow(targetId)
     }.collectAsState(initial = viewModel.targets.value.firstOrNull { it.id == targetId })
     val settingsState by viewModel.settingsState.collectAsState()
+    val updateState by viewModel.updateState.collectAsState()
 
     val currentTarget = target
     if (currentTarget == null) {
@@ -261,10 +278,21 @@ private fun TargetSettingsRoute(
             viewModel.setBackgroundSyncEnabled(targetId, enabled)
         }
     }
+    val onCheckForUpdates = remember(viewModel) {
+        { viewModel.checkForUpdatesManually() }
+    }
+    val onDownloadAndInstallUpdate = remember(viewModel) {
+        { viewModel.downloadAndInstallUpdate() }
+    }
+    val onOpenInstallPermissionSettings = remember(viewModel) {
+        { viewModel.openInstallPermissionSettings() }
+    }
 
     TargetSettingsScreen(
         target = currentTarget,
         settingsState = settingsState,
+        supportsInAppSelfUpdate = viewModel.supportsInAppSelfUpdate,
+        updateState = updateState,
         onLoadFolders = onLoadFolders,
         onToggleFolder = onToggleFolder,
         onConfirmFolderPrompt = onConfirmFolderPrompt,
@@ -272,6 +300,9 @@ private fun TargetSettingsRoute(
         onStripMotionPhotoChange = onStripMotionPhotoChange,
         onSkipRawDngChange = onSkipRawDngChange,
         onBackgroundSyncChange = onBackgroundSyncChange,
+        onCheckForUpdates = onCheckForUpdates,
+        onDownloadAndInstallUpdate = onDownloadAndInstallUpdate,
+        onOpenInstallPermissionSettings = onOpenInstallPermissionSettings,
         onBack = onBack,
     )
 }

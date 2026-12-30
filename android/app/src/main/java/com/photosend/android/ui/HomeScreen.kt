@@ -18,6 +18,7 @@ import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Sync
+import androidx.compose.material.icons.outlined.SystemUpdate
 import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
@@ -50,6 +51,7 @@ import androidx.compose.ui.unit.dp
 import com.photosend.android.model.SyncPhase
 import com.photosend.android.model.SyncProgress
 import com.photosend.android.model.Target
+import com.photosend.android.update.AppUpdateUiState
 import java.time.OffsetDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -63,12 +65,17 @@ fun HomeScreen(
     progressByTarget: Map<String, SyncProgress>,
     missingPermissions: List<String>,
     hasCoreMediaPermissions: Boolean,
+    supportsInAppSelfUpdate: Boolean = false,
+    updateState: AppUpdateUiState = AppUpdateUiState.Unsupported,
     onRequestPermissions: () -> Unit,
     onAddTarget: () -> Unit,
     onSyncTarget: (String) -> Unit,
     onSyncAllEligible: () -> Unit,
     onOpenSettings: (String) -> Unit,
     onDeleteTarget: (String) -> Unit,
+    onDownloadAndInstallUpdate: () -> Unit = {},
+    onDismissUpdate: () -> Unit = {},
+    onOpenInstallPermissionSettings: () -> Unit = {},
 ) {
     var pendingDeleteTarget by remember { mutableStateOf<Target?>(null) }
 
@@ -121,6 +128,17 @@ fun HomeScreen(
             ),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            if (isVisibleHomeUpdateState(supportsInAppSelfUpdate, updateState)) {
+                item(key = "app_update_banner", contentType = "app_update_banner") {
+                    AppUpdateCard(
+                        updateState = updateState,
+                        onDownloadAndInstall = onDownloadAndInstallUpdate,
+                        onDismiss = onDismissUpdate,
+                        onOpenPermissionSettings = onOpenInstallPermissionSettings,
+                    )
+                }
+            }
+
             if (missingPermissions.isNotEmpty()) {
                 item(key = "permissions_banner") {
                     PermissionsCard(
@@ -177,6 +195,222 @@ fun HomeScreen(
                 }
             },
         )
+    }
+}
+
+@Composable
+private fun AppUpdateCard(
+    updateState: AppUpdateUiState,
+    onDownloadAndInstall: () -> Unit,
+    onDismiss: () -> Unit,
+    onOpenPermissionSettings: () -> Unit,
+) {
+    val info = when (updateState) {
+        is AppUpdateUiState.Available -> updateState.info
+        is AppUpdateUiState.Downloading -> updateState.info
+        is AppUpdateUiState.Verifying -> updateState.info
+        is AppUpdateUiState.PermissionRequired -> updateState.info
+        is AppUpdateUiState.ReadyToInstall -> updateState.info
+        is AppUpdateUiState.Error -> updateState.availableUpdate
+        else -> null
+    } ?: return
+
+    val title = when (updateState) {
+        is AppUpdateUiState.Available -> "发现新版本 v${info.version}"
+        is AppUpdateUiState.Downloading -> "正在下载 v${info.version}"
+        is AppUpdateUiState.Verifying -> "正在校验 v${info.version}"
+        is AppUpdateUiState.PermissionRequired -> "需要允许安装应用（v${info.version}）"
+        is AppUpdateUiState.ReadyToInstall -> "准备安装 v${info.version}"
+        is AppUpdateUiState.Error -> "更新失败（v${info.version}）"
+        else -> return
+    }
+
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .semantics { contentDescription = "应用更新提示" },
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.primaryContainer,
+        ),
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = Icons.Outlined.SystemUpdate,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                )
+            }
+
+            when (updateState) {
+                is AppUpdateUiState.Available -> {
+                    val notes = info.releaseNotes.trim()
+                    if (notes.isNotEmpty()) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = notes,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Button(onClick = onDownloadAndInstall) {
+                            Text("下载并安装")
+                        }
+                        TextButton(onClick = onDismiss) {
+                            Text(
+                                text = "忽略此版本",
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            )
+                        }
+                    }
+                }
+
+                is AppUpdateUiState.Downloading -> {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    if (updateState.totalBytes > 0L) {
+                        val fraction = (updateState.downloadedBytes.toFloat() / updateState.totalBytes.toFloat())
+                            .coerceIn(0f, 1f)
+                        LinearProgressIndicator(
+                            progress = { fraction },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        val percent = (fraction * 100f).toInt().coerceIn(0, 100)
+                        Text(
+                            text = "${formatUpdateBytes(updateState.downloadedBytes)} / ${formatUpdateBytes(updateState.totalBytes)} ($percent%)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        )
+                    } else {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "已下载 ${formatUpdateBytes(updateState.downloadedBytes)}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        )
+                    }
+                }
+
+                is AppUpdateUiState.Verifying -> {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "正在校验安装包完整性…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                }
+
+                is AppUpdateUiState.PermissionRequired -> {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "请先在系统设置中开启「允许来自此来源的应用」，返回后可继续安装。",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Button(onClick = onOpenPermissionSettings) {
+                            Text("前往授权")
+                        }
+                        OutlinedButton(onClick = onDownloadAndInstall) {
+                            Text("继续安装")
+                        }
+                    }
+                }
+
+                is AppUpdateUiState.ReadyToInstall -> {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "安装包已校验通过，可继续启动系统安装器。",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Button(onClick = onDownloadAndInstall) {
+                        Text("继续安装")
+                    }
+                }
+
+                is AppUpdateUiState.Error -> {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = updateState.message,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Button(onClick = onDownloadAndInstall) {
+                            Text("重试")
+                        }
+                        TextButton(onClick = onDismiss) {
+                            Text(
+                                text = "忽略此版本",
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            )
+                        }
+                    }
+                }
+
+                else -> Unit
+            }
+        }
+    }
+}
+
+internal fun isVisibleHomeUpdateState(
+    supportsInAppSelfUpdate: Boolean,
+    state: AppUpdateUiState,
+): Boolean {
+    if (!supportsInAppSelfUpdate) return false
+    return when (state) {
+        is AppUpdateUiState.Available,
+        is AppUpdateUiState.Downloading,
+        is AppUpdateUiState.Verifying,
+        is AppUpdateUiState.PermissionRequired,
+        is AppUpdateUiState.ReadyToInstall,
+        -> true
+
+        is AppUpdateUiState.Error -> state.availableUpdate != null
+        AppUpdateUiState.Unsupported,
+        AppUpdateUiState.Idle,
+        AppUpdateUiState.Checking,
+        is AppUpdateUiState.UpToDate,
+        -> false
+    }
+}
+
+internal fun formatUpdateBytes(bytes: Long): String {
+    val safe = bytes.coerceAtLeast(0L)
+    return when {
+        safe >= 1024L * 1024L -> String.format(Locale.ROOT, "%.1f MB", safe / (1024.0 * 1024.0))
+        safe >= 1024L -> String.format(Locale.ROOT, "%.1f KB", safe / 1024.0)
+        else -> "$safe B"
     }
 }
 
