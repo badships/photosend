@@ -658,6 +658,72 @@ class MediaScannerPairingTest {
     }
 
     @Test
+    fun folderSelectionPushdownAndTrashedFallbackWorkAcrossApiLevels() {
+        assertEquals(
+            "_size > 0 AND is_pending = 0 AND relative_path IS NOT NULL AND is_trashed = 0",
+            MediaStoreScanner.buildFolderSelection(includeTrashed = true),
+        )
+        assertEquals(
+            "_size > 0 AND is_pending = 0 AND relative_path IS NOT NULL",
+            MediaStoreScanner.buildFolderSelection(includeTrashed = false),
+        )
+
+        val baseProjection = listOf("_id", "relative_path", "_size", "is_pending")
+
+        // API 30+ provider rejects is_trashed -> falls back removing it from both projection and selection.
+        val calls = mutableListOf<Pair<List<String>, String?>>()
+        val fallback = MediaStoreScanner.queryWithSelectionAndTrashedFallback(
+            baseProjection = baseProjection,
+            selectionBuilder = { includeTrashed -> MediaStoreScanner.buildFolderSelection(includeTrashed) },
+            tryIncludeTrashed = true,
+        ) { projection, selection ->
+            calls.add(projection to selection)
+            if (MediaStoreScanner.COLUMN_IS_TRASHED in projection || selection?.contains("is_trashed") == true) {
+                throw IllegalArgumentException("Invalid column is_trashed")
+            }
+            "ok-selection-fallback"
+        }
+        assertEquals("ok-selection-fallback", fallback)
+        assertEquals(2, calls.size)
+        assertTrue(MediaStoreScanner.COLUMN_IS_TRASHED in calls[0].first)
+        assertTrue(calls[0].second!!.contains("is_trashed = 0"))
+        assertFalse(MediaStoreScanner.COLUMN_IS_TRASHED in calls[1].first)
+        assertFalse(calls[1].second!!.contains("is_trashed"))
+        assertTrue(calls[1].second!!.contains("_size > 0 AND is_pending = 0 AND relative_path IS NOT NULL"))
+
+        // API 29 mode skips is_trashed on first call in both projection and selection.
+        val api29Calls = mutableListOf<Pair<List<String>, String?>>()
+        val api29 = MediaStoreScanner.queryWithSelectionAndTrashedFallback(
+            baseProjection = baseProjection,
+            selectionBuilder = { includeTrashed -> MediaStoreScanner.buildFolderSelection(includeTrashed) },
+            tryIncludeTrashed = false,
+        ) { projection, selection ->
+            api29Calls.add(projection to selection)
+            "ok-api29-selection"
+        }
+        assertEquals("ok-api29-selection", api29)
+        assertEquals(1, api29Calls.size)
+        assertFalse(MediaStoreScanner.COLUMN_IS_TRASHED in api29Calls[0].first)
+        assertEquals(
+            "_size > 0 AND is_pending = 0 AND relative_path IS NOT NULL",
+            api29Calls[0].second,
+        )
+
+        // SecurityException returns null without retrying.
+        val secCalls = AtomicInteger(0)
+        val denied = MediaStoreScanner.queryWithSelectionAndTrashedFallback<String>(
+            baseProjection = baseProjection,
+            selectionBuilder = { includeTrashed -> MediaStoreScanner.buildFolderSelection(includeTrashed) },
+            tryIncludeTrashed = true,
+        ) { _, _ ->
+            secCalls.incrementAndGet()
+            throw SecurityException("Permission denied")
+        }
+        assertNull(denied)
+        assertEquals(1, secCalls.get())
+    }
+
+    @Test
     fun stage2ProbeAndPairEntries_onlyProbesPassedEntriesAndPairsLivePhotos() {
         val cache = InMemoryMediaProbeCache()
         val imgBytes = MotionPhotoParserTest.buildSyntheticJpeg(xmpXml = null)

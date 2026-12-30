@@ -344,6 +344,91 @@ class TargetSettingsFolderPromptTest {
         assertNull(finalState.folderActionError)
     }
 
+    @Test
+    fun folderCacheHitsWithinTtlExpiresAtBoundaryAndInvalidatesOnClockRollback() {
+        val target = baselineTarget(id = "target-cache", usesLocalBaseline = true, baselineEntryCount = 10)
+        var nowMs = 10_000L
+        val harness = createHarness(
+            targets = listOf(target),
+            folders = listOf(
+                MediaFolderInfo("DCIM/Camera", "Camera", itemCount = 10),
+                MediaFolderInfo("DCIM/Screenshots", "Screenshots", itemCount = 5),
+            ),
+            clockMs = { nowMs },
+        )
+
+        loadFoldersAndAwait(harness, target.id)
+        assertEquals(1, harness.scanner.listFoldersCalls)
+
+        // Within TTL (+59_999 ms): cache hit, zero extra scan, zero loading state flicker.
+        nowMs = 10_000L + MainViewModel.DEFAULT_FOLDER_CACHE_TTL_MS - 1L
+        harness.viewModel.loadFoldersForTarget(target.id, forceRefresh = false)
+        assertFalse(harness.viewModel.settingsState.value.isLoadingFolders)
+        assertEquals(1, harness.scanner.listFoldersCalls)
+
+        // Exact TTL boundary (+60_000 ms): cache expired, must rescan.
+        nowMs = 10_000L + MainViewModel.DEFAULT_FOLDER_CACHE_TTL_MS
+        loadFoldersAndAwait(harness, target.id)
+        assertEquals(2, harness.scanner.listFoldersCalls)
+
+        // Clock rollback (nowMs < cachedAt): must invalidate cache and rescan.
+        nowMs = 5_000L
+        loadFoldersAndAwait(harness, target.id)
+        assertEquals(3, harness.scanner.listFoldersCalls)
+
+        // Explicit forceRefresh = true within TTL: must rescan.
+        nowMs = 5_500L
+        harness.viewModel.loadFoldersForTarget(target.id, forceRefresh = true)
+        awaitCondition("forceRefresh should complete") {
+            !harness.viewModel.settingsState.value.isLoadingFolders && harness.scanner.listFoldersCalls == 4
+        }
+    }
+
+    @Test
+    fun folderItemsMapSelectedAndDefaultFlagsAndSyncWithTargetsUpdates() {
+        val target = baselineTarget(
+            id = "target-items",
+            usesLocalBaseline = false,
+            baselineEntryCount = 0,
+            selectedFolders = setOf("DCIM/Camera"),
+        )
+        val harness = createHarness(
+            targets = listOf(target),
+            folders = listOf(
+                MediaFolderInfo("DCIM/Camera", "Camera", itemCount = 10),
+                MediaFolderInfo("DCIM/Screenshots", "Screenshots", itemCount = 5),
+            ),
+        )
+
+        loadFoldersAndAwait(harness, target.id)
+        assertEquals(
+            listOf(
+                FolderOptionItem(
+                    relativePath = "DCIM/Camera",
+                    displayName = "Camera",
+                    itemCount = 10,
+                    selected = true,
+                    isDefault = true,
+                ),
+                FolderOptionItem(
+                    relativePath = "DCIM/Screenshots",
+                    displayName = "Screenshots",
+                    itemCount = 5,
+                    selected = false,
+                    isDefault = false,
+                ),
+            ),
+            harness.viewModel.settingsState.value.folderItems,
+        )
+
+        harness.viewModel.toggleFolder(target.id, "DCIM/Screenshots", selected = true)
+        awaitCondition("folderItems should reflect newly selected folder") {
+            harness.viewModel.settingsState.value.folderItems
+                .firstOrNull { it.relativePath == "DCIM/Screenshots" }
+                ?.selected == true
+        }
+    }
+
     private fun loadFoldersAndAwait(harness: TestHarness, targetId: String) {
         harness.viewModel.loadFoldersForTarget(targetId)
         awaitCondition("folders should load for $targetId") {
@@ -366,6 +451,7 @@ class TargetSettingsFolderPromptTest {
     private fun createHarness(
         targets: List<Target>,
         folders: List<MediaFolderInfo>,
+        clockMs: () -> Long = { 0L },
     ): TestHarness {
         val repository = FakeTargetRepository(targets)
         val coordinator = FakeSyncCoordinator()
@@ -386,8 +472,9 @@ class TargetSettingsFolderPromptTest {
             appContainer = container,
             syncStarter = syncStarter,
             deviceNameProvider = { "TestDevice" },
+            clockMs = clockMs,
         )
-        return TestHarness(repository, coordinator, viewModel)
+        return TestHarness(repository, coordinator, scanner, viewModel)
     }
 
     private fun baselineTarget(
@@ -411,12 +498,14 @@ class TargetSettingsFolderPromptTest {
     private class TestHarness(
         val targetRepository: FakeTargetRepository,
         val coordinator: FakeSyncCoordinator,
+        val scanner: FakeMediaScanner,
         val viewModel: MainViewModel,
     )
 
     private class FakeTargetRepository(initial: List<Target>) : TargetRepository {
         private val _targets = MutableStateFlow(initial)
         override val targets: StateFlow<List<Target>> = _targets.asStateFlow()
+        override val targetsLoaded: StateFlow<Boolean> = MutableStateFlow(true).asStateFlow()
 
         override suspend fun getTarget(targetId: String): Target? =
             _targets.value.firstOrNull { it.id == targetId }
@@ -454,7 +543,11 @@ class TargetSettingsFolderPromptTest {
         override suspend fun pair(rawPayloadJson: String, deviceName: String): Result<Target> =
             Result.failure(UnsupportedOperationException())
 
-        override suspend fun applyDayOneChoice(targetId: String, choice: DayOneChoice): SyncResult =
+        override suspend fun applyDayOneChoice(
+            targetId: String,
+            choice: DayOneChoice,
+            selectedFolders: Set<String>?,
+        ): SyncResult =
             SyncResult.Success(SyncSummary(targetId = targetId))
 
         override suspend fun enableFolderWithBaseline(
@@ -476,6 +569,9 @@ class TargetSettingsFolderPromptTest {
     private class FakeMediaScanner(
         private val folders: List<MediaFolderInfo>,
     ) : MediaScanner {
+        @Volatile
+        var listFoldersCalls: Int = 0
+
         override suspend fun scanIndex(
             selectedFolders: Set<String>,
             skipRawDng: Boolean,
@@ -487,6 +583,9 @@ class TargetSettingsFolderPromptTest {
             skipRawDng: Boolean,
         ): List<MediaCandidate> = emptyList()
 
-        override suspend fun listFolders(): List<MediaFolderInfo> = folders
+        override suspend fun listFolders(): List<MediaFolderInfo> {
+            listFoldersCalls += 1
+            return folders
+        }
     }
 }

@@ -37,6 +37,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -47,7 +48,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import com.photosend.android.model.DEFAULT_SELECTED_FOLDERS
 import com.photosend.android.model.MediaFolderInfo
 import com.photosend.android.model.Target
 
@@ -56,7 +56,7 @@ import com.photosend.android.model.Target
 fun TargetSettingsScreen(
     target: Target,
     settingsState: TargetSettingsUiState,
-    onLoadFolders: (String) -> Unit,
+    onLoadFolders: (String, Boolean) -> Unit,
     onToggleFolder: (String, Boolean) -> Unit,
     onConfirmFolderPrompt: (FolderEnableChoice) -> Unit,
     onDismissFolderPrompt: () -> Unit,
@@ -66,8 +66,13 @@ fun TargetSettingsScreen(
     onBack: () -> Unit,
 ) {
     LaunchedEffect(target.id) {
-        onLoadFolders(target.id)
+        onLoadFolders(target.id, false)
     }
+
+    val onRefreshFolders = remember(target.id, onLoadFolders) {
+        { onLoadFolders(target.id, true) }
+    }
+    val stableOnToggleFolder = remember(onToggleFolder) { onToggleFolder }
 
     val pendingPrompt = settingsState.pendingFolderPrompt?.takeIf { it.targetId == target.id }
     if (pendingPrompt != null) {
@@ -102,7 +107,7 @@ fun TargetSettingsScreen(
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            item(key = "media_options") {
+            item(key = "media_options", contentType = "section_card") {
                 SectionCard(title = "媒体选项") {
                     SettingSwitchRow(
                         title = "动态照片仅传静图",
@@ -120,7 +125,7 @@ fun TargetSettingsScreen(
                 }
             }
 
-            item(key = "background_sync") {
+            item(key = "background_sync", contentType = "section_card") {
                 SectionCard(title = "后台同步") {
                     SettingSwitchRow(
                         title = "尝试后台同步",
@@ -131,7 +136,7 @@ fun TargetSettingsScreen(
                 }
             }
 
-            item(key = "folders_header") {
+            item(key = "folders_header", contentType = "folders_header") {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -146,7 +151,7 @@ fun TargetSettingsScreen(
                         CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
                     } else {
                         TextButton(
-                            onClick = { onLoadFolders(target.id) },
+                            onClick = onRefreshFolders,
                             enabled = !settingsState.isApplyingFolderChoice,
                         ) {
                             Text("刷新")
@@ -170,21 +175,18 @@ fun TargetSettingsScreen(
             }
 
             items(
-                items = settingsState.availableFolders,
+                items = settingsState.folderItems,
                 key = { it.relativePath },
+                contentType = { "folder_row" },
             ) { folder ->
                 FolderSelectionRow(
-                    folder = folder,
-                    checked = folder.relativePath in target.selectedFolders,
-                    isDefault = folder.relativePath in DEFAULT_SELECTED_FOLDERS,
+                    item = folder,
                     enabled = !settingsState.isApplyingFolderChoice,
-                    onCheckedChange = { checked ->
-                        onToggleFolder(folder.relativePath, checked)
-                    },
+                    onCheckedChange = stableOnToggleFolder,
                 )
             }
 
-            item(key = "safety_note") {
+            item(key = "safety_note", contentType = "safety_note") {
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
                     text = "说明：仅通过私网或 Tailscale 明文 HTTP 与接收端通信，绝不删除手机上的任何原图或视频。",
@@ -365,16 +367,14 @@ private fun FolderEnableDialog(
 
 @Composable
 private fun FolderSelectionRow(
-    folder: MediaFolderInfo,
-    checked: Boolean,
-    isDefault: Boolean,
+    item: FolderOptionItem,
     enabled: Boolean,
-    onCheckedChange: (Boolean) -> Unit,
+    onCheckedChange: (String, Boolean) -> Unit,
 ) {
     Card(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(enabled = enabled) { onCheckedChange(!checked) },
+            .clickable(enabled = enabled) { onCheckedChange(item.relativePath, !item.selected) },
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surface,
         ),
@@ -386,29 +386,29 @@ private fun FolderSelectionRow(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Checkbox(
-                checked = checked,
+                checked = item.selected,
                 enabled = enabled,
-                onCheckedChange = onCheckedChange,
+                onCheckedChange = { checked -> onCheckedChange(item.relativePath, checked) },
                 modifier = Modifier.semantics {
-                    contentDescription = "目录 ${folder.relativePath}"
+                    contentDescription = "目录 ${item.relativePath}"
                 },
             )
             Spacer(modifier = Modifier.width(8.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = if (isDefault) "${folder.displayName}（默认）" else folder.displayName,
+                    text = if (item.isDefault) "${item.displayName}（默认）" else item.displayName,
                     style = MaterialTheme.typography.bodyLarge,
                     fontWeight = FontWeight.Medium,
                 )
                 Text(
-                    text = folder.relativePath,
+                    text = item.relativePath,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            if (folder.itemCount > 0) {
+            if (item.itemCount > 0) {
                 Text(
-                    text = "${folder.itemCount} 项",
+                    text = "${item.itemCount} 项",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
