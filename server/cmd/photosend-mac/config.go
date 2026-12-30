@@ -6,18 +6,21 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net"
-	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/badships/photosend/server/internal/core"
 	"github.com/badships/photosend/server/internal/protocol"
+	"github.com/badships/photosend/server/internal/updater"
 )
 
 const (
+	appVersion          = "0.2.0"
+	appBundleIdentifier = "com.badships.photosend"
+
 	defaultReceiverName    = "PhotoSend Mac"
 	defaultFallbackLANHost = "127.0.0.1"
 	configFileName         = "config.json"
@@ -30,14 +33,6 @@ const (
 // userHomeDir allows unit tests to cover home resolution success and fallback.
 var userHomeDir = os.UserHomeDir
 
-// rfc1918Priority lists private IPv4 ranges in strict preference order:
-// 192.168.0.0/16 > 10.0.0.0/8 > 172.16.0.0/12.
-var rfc1918Priority = []netip.Prefix{
-	netip.MustParsePrefix("192.168.0.0/16"),
-	netip.MustParsePrefix("10.0.0.0/8"),
-	netip.MustParsePrefix("172.16.0.0/12"),
-}
-
 // launchOptions holds process-level startup parameters resolved from
 // CLI flags > environment variables > built-in defaults.
 type launchOptions struct {
@@ -49,11 +44,13 @@ type launchOptions struct {
 // persistedConfig stores user-configurable receiver settings inside
 // <data-dir>/config.json and is written atomically.
 type persistedConfig struct {
-	Destination     protocol.DestinationKind `json:"destination"`
-	LocalFolderPath string                   `json:"local_folder_path,omitempty"`
-	DeviceSubdirs   bool                     `json:"device_subdirs"`
-	LANHost         string                   `json:"lan_host,omitempty"`
-	TailscaleHost   string                   `json:"tailscale_host,omitempty"`
+	Destination            protocol.DestinationKind `json:"destination"`
+	LocalFolderPath        string                   `json:"local_folder_path,omitempty"`
+	DeviceSubdirs          bool                     `json:"device_subdirs"`
+	LANHost                string                   `json:"lan_host,omitempty"`
+	TailscaleHost          string                   `json:"tailscale_host,omitempty"`
+	LastUpdateCheckAt      string                   `json:"last_update_check_at,omitempty"`
+	DismissedUpdateVersion string                   `json:"dismissed_update_version,omitempty"`
 }
 
 func defaultDataDir() string {
@@ -187,6 +184,13 @@ func loadPersistedConfig(dataDir string) (persistedConfig, error) {
 			return persistedConfig{}, fmt.Errorf("invalid tailscale_host in config: %w", err)
 		}
 	}
+	cfg.LastUpdateCheckAt = strings.TrimSpace(cfg.LastUpdateCheckAt)
+	if cfg.LastUpdateCheckAt != "" {
+		if _, err := time.Parse(time.RFC3339, cfg.LastUpdateCheckAt); err != nil {
+			cfg.LastUpdateCheckAt = ""
+		}
+	}
+	cfg.DismissedUpdateVersion = updater.NormalizeVersion(cfg.DismissedUpdateVersion)
 	return cfg, nil
 }
 
@@ -207,6 +211,8 @@ func savePersistedConfig(dataDir string, cfg persistedConfig) error {
 			return fmt.Errorf("invalid tailscale_host: %w", err)
 		}
 	}
+	cfg.LastUpdateCheckAt = strings.TrimSpace(cfg.LastUpdateCheckAt)
+	cfg.DismissedUpdateVersion = updater.NormalizeVersion(cfg.DismissedUpdateVersion)
 
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return fmt.Errorf("create data directory %q: %w", dataDir, err)
@@ -250,64 +256,4 @@ func savePersistedConfig(dataDir string, cfg persistedConfig) error {
 	}
 	cleanup = false
 	return nil
-}
-
-func detectLANHost() string {
-	ifaces, err := net.Interfaces()
-	if err != nil {
-		return defaultFallbackLANHost
-	}
-	var addrs []net.Addr
-	for _, iface := range ifaces {
-		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
-			continue
-		}
-		ifAddrs, err := iface.Addrs()
-		if err != nil {
-			continue
-		}
-		addrs = append(addrs, ifAddrs...)
-	}
-	return pickLANIPv4(addrs)
-}
-
-// pickLANIPv4 selects the highest-priority private IPv4 address from addrs:
-// 192.168.0.0/16 > 10.0.0.0/8 > 172.16.0.0/12 > 127.0.0.1.
-func pickLANIPv4(addrs []net.Addr) string {
-	bestTier := len(rfc1918Priority)
-	bestAddr := ""
-
-	for _, raw := range addrs {
-		var ip net.IP
-		switch v := raw.(type) {
-		case *net.IPNet:
-			ip = v.IP
-		case *net.IPAddr:
-			ip = v.IP
-		default:
-			continue
-		}
-		ip4 := ip.To4()
-		if ip4 == nil {
-			continue
-		}
-		addr, ok := netip.AddrFromSlice(ip4)
-		if !ok {
-			continue
-		}
-		for tier, prefix := range rfc1918Priority {
-			if prefix.Contains(addr) {
-				if tier < bestTier {
-					bestTier = tier
-					bestAddr = addr.String()
-				}
-				break
-			}
-		}
-	}
-
-	if bestAddr != "" {
-		return bestAddr
-	}
-	return defaultFallbackLANHost
 }

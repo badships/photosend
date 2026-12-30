@@ -16,6 +16,7 @@ import (
 	"github.com/badships/photosend/server/internal/core"
 	"github.com/badships/photosend/server/internal/protocol"
 	"github.com/badships/photosend/server/internal/store"
+	"github.com/badships/photosend/server/internal/updater"
 	"github.com/badships/photosend/server/native/applephotos"
 	"github.com/egoist/mygo/ui"
 )
@@ -390,6 +391,20 @@ type fakeBackend struct {
 	openFinderPaths []string
 	openFinderErr   error
 
+	detectedLAN      string
+	detectedTS       string
+	detectHostsCalls int
+	detectHostsFn    func(ctx context.Context) (string, string)
+
+	updateResult     updater.Result
+	updateErr        error
+	checkUpdateCalls int
+	checkUpdateVers  []string
+	checkUpdateFn    func(ctx context.Context, currentVersion string) (updater.Result, error)
+
+	openedURLs []string
+	openURLErr error
+
 	openAtLogin   bool
 	chosenDir     string
 	saveConfigErr error
@@ -414,6 +429,8 @@ func newFakeBackend() *fakeBackend {
 		activeDest:      protocol.DestinationApplePhotos,
 		checkAuthStatus: applephotos.AuthorizationStatusAuthorized,
 		reqAuthStatus:   applephotos.AuthorizationStatusAuthorized,
+		detectedLAN:     "192.168.1.20",
+		updateErr:       errors.New("offline in unit test"),
 		token:           "tok-initial-123456",
 		subs:            make(map[uint64]func(core.Event)),
 	}
@@ -574,6 +591,58 @@ func (f *fakeBackend) OpenInFinder(path string) error {
 	return f.openFinderErr
 }
 
+func (f *fakeBackend) DetectHosts(ctx context.Context) (string, string) {
+	f.mu.Lock()
+	f.detectHostsCalls++
+	fn := f.detectHostsFn
+	lan, ts := f.detectedLAN, f.detectedTS
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx)
+	}
+	return lan, ts
+}
+
+func (f *fakeBackend) CheckForUpdate(ctx context.Context, currentVersion string) (updater.Result, error) {
+	f.mu.Lock()
+	f.checkUpdateCalls++
+	f.checkUpdateVers = append(f.checkUpdateVers, currentVersion)
+	fn := f.checkUpdateFn
+	res, err := f.updateResult, f.updateErr
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, currentVersion)
+	}
+	return res, err
+}
+
+func (f *fakeBackend) OpenExternalURL(rawURL string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.openedURLs = append(f.openedURLs, rawURL)
+	return f.openURLErr
+}
+
+func (f *fakeBackend) snapshotOpenedURLs() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]string, len(f.openedURLs))
+	copy(out, f.openedURLs)
+	return out
+}
+
+func (f *fakeBackend) snapshotCheckUpdateCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.checkUpdateCalls
+}
+
+func (f *fakeBackend) snapshotDetectHostsCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.detectHostsCalls
+}
+
 func (f *fakeBackend) Subscribe(fn func(core.Event)) func() {
 	f.mu.Lock()
 	id := f.nextSubID
@@ -667,6 +736,7 @@ func newPanelTester(t *testing.T, fb *fakeBackend, cfg persistedConfig, initDest
 	t.Helper()
 	m := newPanelModel(fb, cfg, "192.168.1.20", initDestErr)
 	m.runAsync = func(fn func()) { fn() }
+	m.nowFn = func() time.Time { return now }
 
 	tt := ui.NewTesterWith(m.view, flyoutWidth, flyoutHeight, ui.TesterOptions{Now: now})
 	t.Cleanup(func() {
@@ -1010,9 +1080,12 @@ func TestSettingsConfirmationFlowsAndControls(t *testing.T) {
 	}
 	tt.Frame()
 
-	// Locked state has no direct switcher buttons.
+	// Locked state has no direct switcher buttons and no permanently visible network form.
 	if tt.HasText("确认切换为本地文件夹") || tt.HasText("确认切换为 Apple 照片") {
 		t.Fatalf("settings must start in locked read-only mode: %q", tt.Texts())
+	}
+	if tt.HasText("网络与 Tailscale 地址") || tt.HasText("LAN 地址") || tt.HasText("应用地址") || tt.HasText("恢复自动探测") {
+		t.Fatalf("settings network override must be collapsed by default: %q", tt.Texts())
 	}
 
 	// Begin change -> local folder: migration notice & default visible path prefill.
@@ -1152,7 +1225,12 @@ func TestSettingsConfirmationFlowsAndControls(t *testing.T) {
 		t.Fatal("expected Apple Photos active and persisted after confirm")
 	}
 
-	// Network host whitelist validation.
+	// Network host whitelist validation (inside bottom collapsible 高级网络覆盖).
+	tt.Scroll(ui.Point{X: 190, Y: 320}, 0, 500)
+	if err := tt.Click("高级网络覆盖"); err != nil {
+		t.Fatalf("click 高级网络覆盖: %v", err)
+	}
+	tt.Frame()
 	tt.Scroll(ui.Point{X: 190, Y: 320}, 0, 500)
 	m.lanHostDraft.Set("198.51.100.1")
 	m.tailscaleHostDraft.Set("")
@@ -1362,7 +1440,13 @@ func TestStartupTempFallbackNeverOverwritesConfig(t *testing.T) {
 				t.Fatalf("click 取消: %v", err)
 			}
 
-			// Modify network hosts and save config.
+			// Expand bottom 高级网络覆盖, modify network hosts and save config.
+			tt.Scroll(ui.Point{X: 190, Y: 320}, 0, 500)
+			if err := tt.Click("高级网络覆盖"); err != nil {
+				t.Fatalf("click 高级网络覆盖: %v", err)
+			}
+			tt.Frame()
+			tt.Scroll(ui.Point{X: 190, Y: 320}, 0, 500)
 			m.lanHostDraft.Set("192.168.1.30")
 			m.tailscaleHostDraft.Set("100.64.0.10")
 			tt.Frame()
@@ -1372,7 +1456,7 @@ func TestStartupTempFallbackNeverOverwritesConfig(t *testing.T) {
 			tt.Frame()
 
 			// Toggle open at login and return home.
-			tt.Scroll(ui.Point{X: 190, Y: 320}, 0, 500)
+			tt.Scroll(ui.Point{X: 190, Y: 320}, 0, -200)
 			if err := tt.Click("开机自启"); err != nil {
 				t.Fatalf("click 开机自启: %v", err)
 			}

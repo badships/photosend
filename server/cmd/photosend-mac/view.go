@@ -121,6 +121,15 @@ var (
 		s.Align(s.Center),
 		s.Justify(s.Center),
 	)
+	updateCardStyle = s.Of(
+		s.Width(s.Fill),
+		s.Padding(10, 12),
+		s.Radius(8),
+		s.Background(s.Palette.Surface),
+		s.BorderWidth(1),
+		s.BorderColor(s.Palette.Accent),
+		s.Gap(6),
+	)
 	cardBoxStyle = s.Of(
 		s.Width(s.Fill),
 		s.Padding(10, 12),
@@ -339,6 +348,9 @@ func (m *panelModel) qrPairingCore() {
 		})
 		ui.Text("使用手机 PhotoSend 扫码配对").Style(valueTextStyle)
 		ui.Textf("当前局域网地址：%s", m.effectiveLANHost).Style(wrappedPathStyle)
+		ui.Show(func() bool { return m.effectiveTailscaleHost.Get() != "" }, func() {
+			ui.Textf("Tailscale 地址：%s", m.effectiveTailscaleHost).Style(wrappedPathStyle)
+		})
 	})
 }
 
@@ -571,6 +583,7 @@ func (m *panelModel) pairedHomeView(c *ui.Context) {
 					})
 				})
 
+				m.updateBannerCard(c)
 				m.feedbackBanners()
 				m.recordsSection(c)
 			})
@@ -579,7 +592,7 @@ func (m *panelModel) pairedHomeView(c *ui.Context) {
 		ui.Divider()
 		ui.Row().Style(footerStyle).Children(func() {
 			ui.Button("+ 配对新手机").Label("+ 配对新手机").OnClick(func() {
-				m.openPairDevice()
+				m.openPairDevice(c)
 			})
 			ui.Button("设置").Label("设置").OnClick(func() {
 				m.openSettings()
@@ -587,6 +600,29 @@ func (m *panelModel) pairedHomeView(c *ui.Context) {
 			ui.Spacer()
 			ui.Button("退出").Label("退出").OnClick(func() {
 				m.backend.Quit()
+			})
+		})
+	})
+}
+
+func (m *panelModel) updateBannerCard(c *ui.Context) {
+	ui.Show(func() bool { return m.updateAvailable.Get() }, func() {
+		ui.Box().Style(updateCardStyle).Role(ui.RoleStatus).Children(func() {
+			ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+				ui.Text(func() string {
+					return "发现新版本 v" + m.updateLatestVersion.Get()
+				}).Style(s.Of(s.Width(s.Fill), s.MinWidth(0), s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text)))
+				ui.Show(func() bool { return m.updateSummary.Get() != "" }, func() {
+					ui.Text(m.updateSummary).Style(wrappedPathStyle)
+				})
+				ui.Row().Style(wrappedButtonRowStyle).Children(func() {
+					ui.Button("前往下载").Label("前往下载").OnClick(func() {
+						m.openUpdateDownload(c)
+					})
+					ui.Button("忽略此版本").Label("忽略此版本").Style(lowWeightBtnStyle).OnClick(func() {
+						m.dismissUpdate()
+					})
+				})
 			})
 		})
 	})
@@ -720,13 +756,13 @@ func (m *panelModel) settingsView(c *ui.Context) {
 				m.settingsDestinationSection(c)
 				ui.Divider()
 
-				m.settingsNetworkSection(c)
-				ui.Divider()
-
 				m.devicesSection(c)
 				ui.Divider()
 
-				m.settingsSystemSection()
+				m.settingsSystemSection(c)
+				ui.Divider()
+
+				m.settingsAdvancedNetworkSection(c)
 			})
 		})
 	})
@@ -861,12 +897,29 @@ func (m *panelModel) settingsDestinationSection(c *ui.Context) {
 	})
 }
 
-func (m *panelModel) settingsNetworkSection(c *ui.Context) {
+func (m *panelModel) settingsAdvancedNetworkSection(c *ui.Context) {
 	ui.Column().Style(sectionStyle).Children(func() {
-		ui.Text("网络与 Tailscale 地址").Style(sectionHeaderStyle)
-		m.hostInputsForm(c)
-		ui.Row().Style(wrappedButtonRowStyle).Children(func() {
-			ui.Button("应用地址").Label("应用地址").OnClick(func() { m.applyHosts(c) })
+		ui.Row().Style(hRowCenter).Children(func() {
+			ui.Button(func() string {
+				if m.settingsAdvancedNetExpanded.Get() {
+					return "高级网络覆盖 ▾"
+				}
+				return "高级网络覆盖 ▸"
+			}).Label("高级网络覆盖").Style(lowWeightBtnStyle).OnClick(func() {
+				m.settingsAdvancedNetExpanded.Set(!m.settingsAdvancedNetExpanded.Peek())
+			})
+		})
+
+		ui.Show(func() bool { return m.settingsAdvancedNetExpanded.Get() }, func() {
+			ui.Box().Style(cardBoxStyle).Children(func() {
+				ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+					m.hostInputsForm(c)
+					ui.Row().Style(wrappedButtonRowStyle).Children(func() {
+						ui.Button("应用地址").Label("应用地址").OnClick(func() { m.applyHosts(c) })
+						ui.Button("恢复自动探测").Label("恢复自动探测").OnClick(func() { m.resetHostsToAuto(c) })
+					})
+				})
+			})
 		})
 	})
 }
@@ -898,11 +951,45 @@ func (m *panelModel) devicesSection(c *ui.Context) {
 	})
 }
 
-func (m *panelModel) settingsSystemSection() {
+func (m *panelModel) settingsSystemSection(c *ui.Context) {
 	ui.Column().Style(sectionStyle).Children(func() {
 		ui.Text("系统与启动").Style(sectionHeaderStyle)
 		ui.Switch(m.openAtLogin, "开机自启").OnChange(func() {
 			m.toggleOpenAtLogin()
+		})
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
+			ui.Text("当前版本：v" + appVersion).Style(s.Of(s.Grow(1), s.MinWidth(0), s.FontSize(12), s.TextColor(s.Palette.Text)))
+			ui.Button(func() string {
+				if m.updateChecking.Get() {
+					return "检查中…"
+				}
+				return "检查更新"
+			}).Label("检查更新").Disabled(func() bool {
+				return m.updateChecking.Get()
+			}).OnClick(func() {
+				m.checkForUpdateManual(c)
+			})
+		})
+		ui.Show(func() bool { return m.updateStatusKind.Get() == updateStatusUpToDate }, func() {
+			ui.Text(m.updateStatusMsg).Style(noticeTextStyle).Role(ui.RoleStatus)
+		})
+		ui.Show(func() bool { return m.updateStatusKind.Get() == updateStatusError }, func() {
+			ui.Text(m.updateStatusMsg).Style(errorTextStyle).Role(ui.RoleAlert)
+		})
+		ui.Show(func() bool { return m.updateStatusKind.Get() == updateStatusAvailable }, func() {
+			ui.Box().Style(updateCardStyle).Role(ui.RoleStatus).Children(func() {
+				ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+					ui.Text(m.updateStatusMsg).Style(s.Of(s.Width(s.Fill), s.MinWidth(0), s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text)))
+					ui.Show(func() bool { return m.updateSummary.Get() != "" }, func() {
+						ui.Text(m.updateSummary).Style(wrappedPathStyle)
+					})
+					ui.Row().Style(wrappedButtonRowStyle).Children(func() {
+						ui.Button("前往下载").Label("前往下载").OnClick(func() {
+							m.openUpdateDownload(c)
+						})
+					})
+				})
+			})
 		})
 	})
 }
